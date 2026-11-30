@@ -74,11 +74,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      # Most of what this job compiles is Catch2 (106 of 149 files), and it is
+      # the same every run. ccache keeps the objects between runs, keyed per
+      # job; a pull request starts from the cache main last saved.
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
 
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      # A number, not a bare --parallel: with the Makefile generator that is an
+      # unbounded make -j, and the macOS runner (3 cores) started all 149
+      # compilers at once and took 13 minutes where it used to take 5.
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel "$(getconf _NPROCESSORS_ONLN)"
+
+      - name: ccache statistics
+        run: ccache --show-stats
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
@@ -108,11 +123,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      # Most of what this job compiles is Catch2 (106 of 149 files), and it is
+      # the same every run. ccache keeps the objects between runs, keyed per
+      # job; a pull request starts from the cache main last saved.
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: ${{ github.job }}
 
+      - name: Configure
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      # A number, not a bare --parallel: with the Makefile generator that is an
+      # unbounded make -j, and the macOS runner (3 cores) started all 149
+      # compilers at once and took 13 minutes where it used to take 5.
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel "$(getconf _NPROCESSORS_ONLN)"
+
+      - name: ccache statistics
+        run: ccache --show-stats
 
       - name: Test
         run: ctest --test-dir build --output-on-failure
