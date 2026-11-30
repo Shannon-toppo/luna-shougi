@@ -19,6 +19,7 @@ add_executable(luna_tests
   test_see.cpp
   test_timeman.cpp
   test_tt.cpp
+  test_usi_client.cpp
   test_usi_engine.cpp
 )
 target_include_directories(luna_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
