@@ -99,8 +99,12 @@ jobs:
       - name: The same, for networks on the older quantization scale
         run: python -m training.verify --engine build/luna-shougi --random-net ci-g0.nnue --sfen ci.sfen --scale-generation 0
 
+  # macos-latest rather than a pinned image: GitHub retired macos-14 and the
+  # job was cancelled before it started, with nothing in the log. Every image
+  # macos-latest has pointed to since 14 is Apple Silicon, which is what this
+  # job exists to cover (the NEON kernels).
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
