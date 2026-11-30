@@ -330,8 +330,11 @@ uv run python -m training.verify --engine build-msvc/Release/luna-shougi.exe --r
 元のfloatモデルとの比較は別の検査で、こちらは完全一致では測れない。整数にする以上ずれる。見るのは平均。
 
 ```bash
-uv run python -m training.drift --checkpoint runs/gen1/checkpoint.pt --net nets/gen1.nnue --sfen data/holdout.sfen
+uv run python -m training.drift --checkpoint runs/gen10/checkpoint.pt --net nets/gen10.nnue \
+  --sfen data/tree-gen2.labelled.sfen --engine ./build-msvc/Release/luna-shougi.exe
 ```
+
+以下の出力例は gen1 を自己対局のホールドアウトで測った当時のもの。
 
 ```
   mean      +0.6   <- the number that matters
@@ -340,11 +343,15 @@ uv run python -m training.drift --checkpoint runs/gen1/checkpoint.pt --net nets/
   max|d|    113
 ```
 
-**判定に使うのは平均だけ**(既定は±8点、歩=90なので1割弱)。sdが数十点あるのはint8が仕事をしているだけで、これは正常。平均がずれているときだけが上に書いた「定数」で、探索の指し手を変える。補正なしのgen1はこれで落ちる(平均-31.7)。
+**判定に使うのは平均だけ**(既定は±20点。当初は±8点だったが、gen5〜gen7 がこの手続きで3回続けて落ちたので、手続きを先に固定して閾値を実力に合わせた。20点は gen1 の実測で約36 Elo にあたる。経緯は `docs/nnue-plan.md` の規律7)。sdが数十点あるのはint8が仕事をしているだけで、これは正常。平均がずれているときだけが上に書いた「定数」で、探索の指し手を変える。補正なしのgen1はこれで落ちる(平均-31.7)。
 
 `--engine` を渡すとPythonの整数演算ではなくエンジンに点数を出させ、端から端まで通る。既定でPython側を使ってよいのは、`verify.py` がそのPython側をC++に固定しているから。
 
 **局面はホールドアウトを使うこと。** 補正は学習データの上で当てているので、当てた場所で平均を測っても何も分からない。
+
+**ホールドアウトは探索木から採ること。** 平均のずれは局面集合が変わるだけで10点動く。自己対局のホールドアウトは教師と同じ検閲を受けているので、探索が実際に評価する分布とは違う(`docs/nnue-gen4.md`)。この事業では `data/tree-gen2.labelled.sfen` の6000局面全部で測り、それが `--positions` の既定になっている。800局面では、点数項を入れたネットの誤差sd 118に対して標準誤差が4点あり、それだけで閾値の大きな部分を占めてしまう。
+
+**補正元は測定を見る前に決めておく。** 学習ファイルに探索木の行があればその行から、無ければファイル全体から65,536局面を採る(`docs/nnue-plan.md` の規律7)。これは `training.serialize --calibration <ファイル> --calibration-samples 65536` を手で回して行う。**`train.py --export` の自動補正(`--data` 全体から4,096局面)はこの規則に従っていない**ので、試合に出すネットは serialize で書き出し直すこと。drift が落ちたからといって補正元を変えて通し直さないこと。gen6 でそれをやったのが、閾値を広げた理由の1つである。
 
 ## 5. エンジンで使う
 

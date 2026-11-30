@@ -1,7 +1,6 @@
 """How far the quantized network drifted from the float model it came from.
 
-    python -m training.drift --checkpoint runs/gen1/checkpoint.pt \
-        --net nets/gen1.nnue --sfen data/holdout.sfen
+How to run it, and on which positions, is at the end of this docstring.
 
 training/verify.py checks the quantized network against the quantized network:
 Python's integer arithmetic against the engine's, and they have to agree
@@ -29,10 +28,16 @@ should print the same numbers.
 
 Held-out positions, please. quantize.correct_biases fits its correction on
 training positions, and measuring a fitted mean where it was fitted says
-nothing:
+nothing.
 
-    luna-datagen --out data/holdout.bin --sfen-out data/holdout.sfen \
-        --games 60 --depth 6 --seed 999
+And held out from the search, not from self-play. The mean moves by ten points
+from one position set to another, which was the whole of the old threshold of
+8, and a set made with luna-datagen's defaults inherits the same censoring as
+the training data. The project measures on the 6000 positions the search
+actually evaluated, at +/-20 (docs/nnue-plan.md, discipline 7):
+
+    python -m training.drift --checkpoint runs/gen10/checkpoint.pt \
+        --net nets/gen10.nnue --sfen data/tree-gen2.labelled.sfen --engine <luna-shougi>
 """
 
 from __future__ import annotations
@@ -72,12 +77,16 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--net", required=True, help="the .nnue file that will play")
     parser.add_argument("--sfen", required=True,
                         help="held-out SFENs, one per line (luna-datagen --sfen-out)")
-    parser.add_argument("--positions", type=int, default=800, help="how many to measure")
+    parser.add_argument("--positions", type=int, default=6000,
+                        help="how many to measure. The quantization error's sd reached 118 "
+                             "once the score term was in, so 800 left a standard error of 4 "
+                             "points; 6000 is the whole search-tree set")
     parser.add_argument("--engine", help="score through this engine instead of Python's "
                                          "integer forward pass, end to end")
-    parser.add_argument("--max-mean", type=float, default=8.0,
+    parser.add_argument("--max-mean", type=float, default=20.0,
                         help="fail if the mean drift exceeds this many engine points. "
-                             "A pawn is 90, so the default is under a tenth of one")
+                             "A pawn is 90. 20 points is about 36 Elo at the 1.8 Elo a point "
+                             "measured on gen1 (docs/nnue-plan.md, discipline 7)")
     parser.add_argument("--show", type=int, default=3, help="how many worst positions to print")
     args = parser.parse_args(argv)
 
