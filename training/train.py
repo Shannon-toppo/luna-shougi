@@ -1,6 +1,6 @@
 """Train a HalfKP network, stoppably.
 
-    python -m training.train --data data/gen1.bin --run runs/net1 --steps 400000
+    python -m training.train --data data/gen1.bin --run runs/net1 --steps 3125
 
 Stopping and starting again:
 
@@ -35,7 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data", nargs="+", help="one or more .bin files from luna-datagen")
     parser.add_argument("--resume", action="store_true", help="carry on from the checkpoint")
 
-    parser.add_argument("--steps", type=int, default=400_000, help="total optimizer steps")
+    parser.add_argument("--steps", type=int, default=3125,
+                        help="total optimizer steps. 3,125 is the peak measured on gen10's "
+                             "data (3,125 and 6,250 tie, 1,562 and 12,500 lose, 100k loses "
+                             "badly; docs/nnue-step-budget.md). Re-measure it when the data "
+                             "or the recipe changes")
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--lr-gamma", type=float, default=0.99,
