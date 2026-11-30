@@ -16,7 +16,9 @@ budget gets changed halfway through a run.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -70,6 +72,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--calibration-samples", type=int, default=4096,
                         help="positions from --data used to correct the quantized biases "
                              "on every --export. 0 exports without the correction")
+    parser.add_argument("--ema-decay", type=float, default=0.0,
+                        help="also keep an exponential moving average of the weights, "
+                             "blended in after every step with this decay (0.999 averages "
+                             "over roughly the last 1000 steps), and write it next to the "
+                             "checkpoint as ema.pt. 0, the default, keeps none and leaves "
+                             "the run exactly as it was without the option")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     return parser
 
@@ -160,9 +168,28 @@ def main(argv: list[str]) -> int:
         seed=args.seed,
     )
 
+    # The average is the network as it would be with the last ~1/(1-decay)
+    # steps' noise taken out. If the short runs win because the learning rate
+    # is still large when a long run is stopped (docs/next-phases.md, phase
+    # 10), the average of a long run should play like a short one. It reads
+    # no random numbers and does not touch the trained weights, so a run with
+    # it is the same run as one without.
+    ema = None
+    if args.ema_decay > 0:
+        ema = copy.deepcopy(net)
+        for parameter in ema.parameters():
+            parameter.requires_grad_(False)
+
     step = 0
     if state is not None:
         net.load_state_dict(state["model"])
+        if ema is not None:
+            if "ema" in state:
+                ema.load_state_dict(state["ema"])
+            else:
+                ema.load_state_dict(state["model"])
+                print("warning: the checkpoint has no average; starting it from the "
+                      "current weights", file=sys.stderr)
         optimizer.load_state_dict(state["optimizer"])
         sparse_optimizer.load_state_dict(state["sparse_optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -221,7 +248,7 @@ def main(argv: list[str]) -> int:
         log(record)
 
     def snapshot() -> dict:
-        return {
+        payload = {
             "step": step,
             "model": net.state_dict(),
             "optimizer": optimizer.state_dict(),
@@ -232,6 +259,22 @@ def main(argv: list[str]) -> int:
             "rng": checkpoint.rng_state(),
             "args": vars(args),
         }
+        if ema is not None:
+            payload["ema"] = ema.state_dict()
+        return payload
+
+    def save() -> None:
+        checkpoint.save(run_dir, snapshot(), keep_every=args.keep_every)
+        if ema is None:
+            return
+        # The average on its own, shaped like a checkpoint ("model" and
+        # "args"), so serialize.py, drift.py and baseline.py take it as one.
+        average = {"step": step, "model": ema.state_dict(), "args": vars(args)}
+        temporary = run_dir / "ema.pt.tmp"
+        torch.save(average, temporary)
+        os.replace(temporary, run_dir / "ema.pt")
+        if args.keep_every and step and step % args.keep_every == 0:
+            torch.save(average, run_dir / f"ema-{step:09d}.pt")
 
     def export_network() -> None:
         if not args.export:
@@ -265,7 +308,7 @@ def main(argv: list[str]) -> int:
             # Checkpoint once on the way into the pause, then idle. The GPU is
             # free while this loop spins; the process is only holding its
             # place in the data.
-            checkpoint.save(run_dir, snapshot(), keep_every=args.keep_every)
+            save()
             print(f"paused at step {step}; remove {driver.dir / control.PAUSE} to carry on")
             while driver.poll() == control.PAUSE:
                 time.sleep(1.0)
@@ -295,6 +338,12 @@ def main(argv: list[str]) -> int:
         scheduler.step()
         sparse_scheduler.step()
         net.clip_weights()
+        if ema is not None:
+            # After the clip: a blend of weights that are all inside the
+            # bounds stays inside them, so the average never needs its own.
+            with torch.no_grad():
+                for average, current in zip(ema.parameters(), net.parameters()):
+                    average.lerp_(current, 1.0 - args.ema_decay)
 
         step += 1
         running_loss += float(loss.detach())
@@ -322,10 +371,10 @@ def main(argv: list[str]) -> int:
             validate()
 
         if step % args.save_every == 0:
-            checkpoint.save(run_dir, snapshot(), keep_every=args.keep_every)
+            save()
             export_network()
 
-    checkpoint.save(run_dir, snapshot(), keep_every=args.keep_every)
+    save()
     export_network()
     # A last measurement whatever the step count landed on, so that a run that
     # was stopped by hand still ends with a number that can be compared. Unless
