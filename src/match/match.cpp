@@ -77,20 +77,21 @@ MatchReport RunMatch(const MatchConfig& config,
   MatchScore running;
   std::string first_error;
 
-  const auto play_rounds = [&](int worker) {
-    // Each worker owns its own pair of engine processes for the whole run.
-    // Restarting them per game would measure process start-up as much as
-    // playing strength, and would throw away the transposition table every
-    // time for no reason.
-    UsiClient first;
-    UsiClient second;
+  // Each worker owns its own pair of engine processes for the whole run.
+  // Restarting them per game would measure process start-up as much as
+  // playing strength, and would throw away the transposition table every
+  // time for no reason.
+  const auto start_pair = [&](UsiClient& first, UsiClient& second) {
     std::string error;
     if (!first.Start(config.first, error) || !second.Start(config.second, error)) {
       std::lock_guard<std::mutex> lock(mutex);
       if (first_error.empty()) first_error = error;
-      return;
+      return false;
     }
+    return true;
+  };
 
+  const auto play_rounds = [&](int worker, UsiClient& first, UsiClient& second) {
     for (int round = worker; round < rounds; round += workers) {
       {
         std::lock_guard<std::mutex> lock(mutex);
@@ -117,17 +118,42 @@ MatchReport RunMatch(const MatchConfig& config,
         }
       }
     }
-
-    first.Quit();
-    second.Quit();
   };
+
+  // The first pair is started before any other worker exists, so an engine
+  // that will not start, or that loaded the wrong evaluation, stops the match
+  // before a single game is played rather than after the other workers have
+  // filled the report with games against the wrong opponent.
+  UsiClient first0;
+  UsiClient second0;
+  if (!start_pair(first0, second0)) {
+    first0.Quit();
+    second0.Quit();
+    report.error = first_error;
+    return report;
+  }
+  report.first_eval = first0.Eval();
+  report.second_eval = second0.Eval();
+  if (log) {
+    log(first0.Name() + ": " + (first0.Eval().empty() ? "evaluation not reported" : first0.Eval()));
+    log(second0.Name() + ": " +
+        (second0.Eval().empty() ? "evaluation not reported" : second0.Eval()));
+  }
 
   std::vector<std::thread> threads;
   threads.reserve(static_cast<size_t>(workers - 1));
   for (int worker = 1; worker < workers; ++worker) {
-    threads.emplace_back(play_rounds, worker);
+    threads.emplace_back([&, worker] {
+      UsiClient first;
+      UsiClient second;
+      if (start_pair(first, second)) play_rounds(worker, first, second);
+      first.Quit();
+      second.Quit();
+    });
   }
-  play_rounds(0);
+  play_rounds(0, first0, second0);
+  first0.Quit();
+  second0.Quit();
   for (std::thread& thread : threads) thread.join();
 
   report.error = first_error;

@@ -20,7 +20,27 @@ struct EngineSpec {
   std::vector<EngineOption> options;
   // Shown in the match report. Defaults to whatever the engine calls itself.
   std::string label;
+  // Which evaluation the engine has to report once it is ready: "nnue",
+  // "hand-written", or empty to work it out from the options (ExpectedEval).
+  std::string expect_eval;
 };
+
+// The evaluation `spec` has to end up with, or empty when nothing is implied.
+//
+// An explicit --expect-eval wins. Otherwise a non-empty EvalFile means a
+// network was asked for, so anything but "nnue" is the wrong engine: a
+// mistyped path, or a network of another width, falls back to the
+// hand-written evaluation with nothing but an info line to say so, and a
+// thousand games later the match has measured something nobody asked about.
+// An empty EvalFile asks for the hand-written evaluation. With no EvalFile at
+// all the engine may load an eval.nnue sitting beside it, which is a
+// legitimate setup, so nothing is implied and only --expect-eval can say.
+std::string ExpectedEval(const EngineSpec& spec);
+
+// "nnue" or "hand-written" when `line` is the engine saying which evaluation
+// it now uses ("info string eval nnue <path> (avx2)", "info string eval
+// hand-written"), empty for every other line, "eval dump" lines included.
+std::string EvalKind(const std::string& line);
 
 // How long to wait for an engine that is not thinking. An engine which needs
 // longer than this to answer "isready" is loading something enormous, and one
@@ -43,6 +63,12 @@ class UsiClient {
     return name_;
   }
 
+  // The last line in which the engine said which evaluation it uses, minus
+  // "info string ", or empty if it never said.
+  const std::string& Eval() const {
+    return eval_;
+  }
+
   bool NewGame(std::string& error);
 
   // Sends `position` and then `go`, and waits for the bestmove. `move` comes
@@ -63,6 +89,7 @@ class UsiClient {
 
   Process process_;
   std::string name_;
+  std::string eval_;
 };
 
 }  // namespace luna::match

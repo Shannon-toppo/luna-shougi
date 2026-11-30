@@ -13,7 +13,25 @@ std::string FirstToken(const std::string& line) {
   return token;
 }
 
+constexpr const char* kEvalPrefix = "info string eval ";
+
 }  // namespace
+
+std::string ExpectedEval(const EngineSpec& spec) {
+  if (!spec.expect_eval.empty()) return spec.expect_eval;
+  // The last one counts, as it would in the engine.
+  for (auto it = spec.options.rbegin(); it != spec.options.rend(); ++it) {
+    if (it->name == "EvalFile") return it->value.empty() ? "hand-written" : "nnue";
+  }
+  return "";
+}
+
+std::string EvalKind(const std::string& line) {
+  if (line.rfind(kEvalPrefix, 0) != 0) return "";
+  const std::string kind = FirstToken(line.substr(std::string(kEvalPrefix).size()));
+  if (kind == "nnue" || kind == "hand-written") return kind;
+  return "";
+}
 
 bool UsiClient::WaitFor(const std::string& token,
                         std::chrono::milliseconds timeout,
@@ -26,6 +44,7 @@ bool UsiClient::WaitFor(const std::string& token,
       return false;
     }
     if (FirstToken(line) == token) return true;
+    if (!EvalKind(line).empty()) eval_ = line.substr(std::string("info string ").size());
     // Anything else is an info line, an id line, an option line or noise the
     // engine wrote to standard error. None of it is our business here.
     if (FirstToken(line) == "id") {
@@ -70,6 +89,24 @@ bool UsiClient::Start(const EngineSpec& spec, std::string& error) {
   if (!process_.WriteLine("isready") || !WaitFor("readyok", kHandshakeTimeout, line)) {
     error = spec.path + ": no readyok";
     return false;
+  }
+
+  // The engine has now loaded whatever it is going to play with, and said so
+  // before readyok. Checked on every start, not once per match, because each
+  // worker starts its own engines and a file can change underneath a run.
+  const std::string expected = ExpectedEval(spec);
+  if (!expected.empty()) {
+    if (eval_.empty()) {
+      error = name_ + ": expected the " + expected +
+              " evaluation, but the engine never said which one it uses";
+      return false;
+    }
+    const std::string actual = EvalKind("info string " + eval_);
+    if (actual != expected) {
+      error = name_ + ": expected the " + expected + " evaluation, the engine reports \"" +
+              eval_ + "\"";
+      return false;
+    }
   }
   return true;
 }

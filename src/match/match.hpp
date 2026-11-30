@@ -37,6 +37,11 @@ struct MatchReport {
   // From the first engine's point of view.
   MatchScore score;
   std::vector<GameRecord> games;
+  // What each engine said it evaluates with, as the first pair of engines
+  // reported it ("eval nnue <path> (avx2)", "eval hand-written"). Empty if
+  // the engine never said, or the match did not get that far.
+  std::string first_eval;
+  std::string second_eval;
   // Set when the match could not be run at all, e.g. an engine that would
   // not start. Games already played are still in `games`.
   std::string error;

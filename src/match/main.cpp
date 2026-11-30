@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
@@ -20,6 +21,9 @@ Engine options apply to the engine named by the most recent --engine:
   --name NAME            what to call it in the report (default: its id name)
   --arg ARG              an extra command line argument for it
   --option NAME=VALUE    a USI setoption, repeatable
+  --expect-eval KIND     nnue or hand-written: refuse to play unless the engine
+                         reports it once ready. Implied by --option EvalFile=,
+                         nnue for a path and hand-written for an empty value
 
 Time control, pick one (default: --byoyomi 1000):
   --time MS              main time per side
@@ -109,7 +113,7 @@ bool CommandLine::Parse(MatchConfig& config,
       continue;
     }
 
-    if (flag == "--name" || flag == "--arg" || flag == "--option") {
+    if (flag == "--name" || flag == "--arg" || flag == "--option" || flag == "--expect-eval") {
       if (current_ == nullptr) {
         error = flag + " has to come after an --engine";
         return false;
@@ -117,6 +121,12 @@ bool CommandLine::Parse(MatchConfig& config,
       if (!Value(flag, text, error)) return false;
       if (flag == "--name") {
         current_->label = text;
+      } else if (flag == "--expect-eval") {
+        if (text != "nnue" && text != "hand-written") {
+          error = "--expect-eval wants nnue or hand-written, got " + text;
+          return false;
+        }
+        current_->expect_eval = text;
       } else if (flag == "--arg") {
         current_->args.push_back(text);
       } else {
@@ -193,6 +203,25 @@ bool CommandLine::Parse(MatchConfig& config,
   // number printed at the start honest.
   config.games += config.games % 2;
   if (!time_control_given) config.tc.byoyomi_ms = 1000;
+
+  // Each engine runs in its own directory (process.cpp), so a relative
+  // EvalFile is looked up from there, not from where luna-match was started.
+  // `--option EvalFile=nets/a.nnue` then misses, the engine falls back to the
+  // hand-written evaluation, and only the eval check stops the match. A file
+  // that exists from here is what was meant, so it is handed over absolute.
+  // One that does not is left alone: "eval.nnue" may well sit beside the
+  // engine, which is the engine's own lookup to make.
+  for (EngineSpec* spec : {&config.first, &config.second}) {
+    for (EngineOption& option : spec->options) {
+      if (option.name != "EvalFile" || option.value.empty()) continue;
+      const std::filesystem::path path(option.value);
+      std::error_code ec;
+      if (path.is_relative() && std::filesystem::is_regular_file(path, ec)) {
+        const std::filesystem::path full = std::filesystem::absolute(path, ec);
+        if (!ec) option.value = full.generic_string();
+      }
+    }
+  }
   return true;
 }
 
@@ -269,6 +298,14 @@ int main(int argc, char** argv) {
   std::cout << '\n'
             << first << " vs " << second << ": " << FormatScore(report.score) << '\n'
             << FormatElo(report.score) << '\n';
+  // Always printed, --quiet or not: a result is only worth keeping with the
+  // evaluations it was played between written next to it.
+  if (!report.first_eval.empty() || !report.second_eval.empty()) {
+    std::cout << "  " << first << ": " << (report.first_eval.empty() ? "?" : report.first_eval)
+              << '\n'
+              << "  " << second << ": "
+              << (report.second_eval.empty() ? "?" : report.second_eval) << '\n';
+  }
 
   if (!report.error.empty()) {
     std::cerr << "luna-match: " << report.error << '\n';
