@@ -65,6 +65,40 @@ jobs:
       - name: The same, for networks on the older quantization scale
         run: python -m training.verify --engine build/Release/luna-shougi.exe --random-net ci-g0.nnue --sfen ci.sfen --scale-generation 0
 
+  # libstdc++ does not leak ::size_t the way MSVC's and libc++'s headers do,
+  # so a missing <cstddef> builds on both other jobs and fails here. The
+  # Proxmox nodes that take datagen chunks run Linux and GCC, so this is the
+  # build they get.
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install numpy
+        run: pip install numpy
+
+      - name: Generate positions
+        run: ./build/luna-datagen --out ci.bin --sfen-out ci.sfen --games 6 --depth 4 --nodes 30000 --maxply 80 --concurrency 2
+
+      - name: Python and C++ agree on the evaluation
+        run: python -m training.verify --engine build/luna-shougi --random-net ci.nnue --sfen ci.sfen
+
+      - name: The same, for networks on the older quantization scale
+        run: python -m training.verify --engine build/luna-shougi --random-net ci-g0.nnue --sfen ci.sfen --scale-generation 0
+
   macos-arm64:
     runs-on: macos-14
     steps:
