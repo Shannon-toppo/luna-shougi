@@ -32,7 +32,7 @@ Table::Table() {
     for (auto& per_type : per_color) {
       // Count 0 contributes nothing, which keeps an empty hand out of the key.
       per_type[0] = 0;
-      for (size_t n = 1; n < per_type.size(); ++n) per_type[n] = rng.Next();
+      for (std::size_t n = 1; n < per_type.size(); ++n) per_type[n] = rng.Next();
     }
   }
   side = rng.Next();
