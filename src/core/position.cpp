@@ -60,6 +60,8 @@ Position::Position() {
 
 void Position::Clear() {
   board_.fill(kNoPiece);
+  by_color_.fill(Bitboard{});
+  by_type_.fill(Bitboard{});
   for (auto& per_color : hand_) per_color.fill(0);
   king_.fill(kSquareNone);
   side_ = kBlack;
@@ -148,7 +150,13 @@ bool Position::SetSfen(const std::string& sfen) {
   ply_ = ply;
   for (Square sq = 0; sq < kSquareNb; ++sq) {
     const Piece p = board_[sq];
-    if (p != kNoPiece && TypeOf(p) == kKing) king_[ColorOf(p)] = sq;
+    if (p != kNoPiece) {
+      const Color c = ColorOf(p);
+      const PieceType pt = TypeOf(p);
+      by_color_[c].Set(sq);
+      by_type_[pt].Set(sq);
+      if (pt == kKing) king_[c] = sq;
+    }
   }
   key_ = ComputeKey();
   return true;
@@ -218,32 +226,27 @@ uint64_t Position::ComputeKey() const {
   return key;
 }
 
-bool Position::IsSquareAttacked(Square sq, Color by) const {
+Bitboard Position::AttackersTo(Square sq, Color by, Bitboard occ) const {
   const Color them = Opponent(by);
+  const Bitboard golds = by_type_[kGold] | by_type_[kProPawn] | by_type_[kProLance] |
+                         by_type_[kProKnight] | by_type_[kProSilver];
+  const Bitboard hdk = by_type_[kKing] | by_type_[kHorse] | by_type_[kDragon];
+  const Bitboard rooks = by_type_[kRook] | by_type_[kDragon];
+  const Bitboard bishops = by_type_[kBishop] | by_type_[kHorse];
 
-  // A knight of `by` attacks `sq` exactly when a knight of the other color on
-  // `sq` would attack its square, because the two move sets are mirrors.
-  for (const uint8_t from : KnightAttacks(them, sq)) {
-    if (board_[from] == MakePiece(by, kKnight)) return true;
-  }
+  const Bitboard att = (bb::StepAttack(them, kPawn, sq) & by_type_[kPawn]) |
+                       (bb::StepAttack(them, kKnight, sq) & by_type_[kKnight]) |
+                       (bb::StepAttack(them, kSilver, sq) & by_type_[kSilver]) |
+                       (bb::StepAttack(them, kGold, sq) & golds) |
+                       (bb::StepAttack(them, kKing, sq) & hdk) |
+                       (bb::LanceAttacks(them, sq, occ) & by_type_[kLance]) |
+                       (bb::BishopAttacks(sq, occ) & bishops) |
+                       (bb::RookAttacks(sq, occ) & rooks);
+  return att & by_color_[by];
+}
 
-  for (int d = 0; d < kDirectionNb; ++d) {
-    const SquareList& line = Ray(sq, static_cast<Direction>(d));
-    for (int i = 0; i < line.size; ++i) {
-      const Square from = line.squares[i];
-      const Piece p = board_[from];
-      if (p == kNoPiece) continue;
-      if (ColorOf(p) == by) {
-        // Seen from `from`, our square lies in the opposite direction.
-        const Direction back = Opposite(static_cast<Direction>(d));
-        const PieceType pt = TypeOf(p);
-        if (i == 0 && (StepDirections(by, pt) >> back) & 1) return true;
-        if ((SlideDirections(by, pt) >> back) & 1) return true;
-      }
-      break;  // The first occupied square blocks everything behind it.
-    }
-  }
-  return false;
+bool Position::IsSquareAttacked(Square sq, Color by) const {
+  return AttackersTo(sq, by, Occupied()).Any();
 }
 
 bool Position::IsKingAttacked(Color c) const {
@@ -274,6 +277,9 @@ void Position::DoMove(Move m) {
     const Piece dropped = MakePiece(us, pt);
     state.moved = dropped;
     board_[to] = dropped;
+    const Bitboard to_bb = bb::SquareBb(to);
+    by_color_[us] |= to_bb;
+    by_type_[pt] |= to_bb;
     key_ ^= keys.psq[dropped][to];
     key_ ^= keys.hand[us][pt][hand_[us][pt]];
     --hand_[us][pt];
@@ -282,14 +288,23 @@ void Position::DoMove(Move m) {
   } else {
     const Square from = m.From();
     const Piece moved = board_[from];
+    const PieceType moved_pt = TypeOf(moved);
     state.moved = moved;
     key_ ^= keys.psq[moved][from];
     board_[from] = kNoPiece;
 
+    const Bitboard from_bb = bb::SquareBb(from);
+    const Bitboard to_bb = bb::SquareBb(to);
+    by_color_[us] ^= from_bb | to_bb;
+    by_type_[moved_pt] ^= from_bb;
+
     const Piece captured = board_[to];
     if (captured != kNoPiece) {
       state.captured = captured;
-      const PieceType raw = RawType(TypeOf(captured));
+      const PieceType cap_pt = TypeOf(captured);
+      by_color_[Opponent(us)] ^= to_bb;
+      by_type_[cap_pt] ^= to_bb;
+      const PieceType raw = RawType(cap_pt);
       key_ ^= keys.psq[captured][to];
       key_ ^= keys.hand[us][raw][hand_[us][raw]];
       state.hand_index = static_cast<int8_t>(hand_[us][raw]);
@@ -297,11 +312,12 @@ void Position::DoMove(Move m) {
       key_ ^= keys.hand[us][raw][hand_[us][raw]];
     }
 
-    const Piece placed =
-        m.IsPromotion() ? MakePiece(us, PromotedType(TypeOf(moved))) : moved;
+    const PieceType placed_pt = m.IsPromotion() ? PromotedType(moved_pt) : moved_pt;
+    const Piece placed = MakePiece(us, placed_pt);
     board_[to] = placed;
+    by_type_[placed_pt] |= to_bb;
     key_ ^= keys.psq[placed][to];
-    if (TypeOf(placed) == kKing) king_[us] = to;
+    if (placed_pt == kKing) king_[us] = to;
   }
 
   side_ = Opponent(us);
@@ -321,19 +337,37 @@ void Position::UndoMove() {
   const Color us = side_;
   const Move m = state.move;
   const Square to = m.To();
+  const Bitboard to_bb = bb::SquareBb(to);
 
   if (m.IsDrop()) {
+    const PieceType pt = m.DroppedType();
     board_[to] = kNoPiece;
-    ++hand_[us][m.DroppedType()];
+    by_color_[us] ^= to_bb;
+    by_type_[pt] ^= to_bb;
+    ++hand_[us][pt];
     return;
   }
 
+  const Square from = m.From();
+  const Bitboard from_bb = bb::SquareBb(from);
   const Piece placed = board_[to];
-  const Piece moved = m.IsPromotion() ? MakePiece(us, RawType(TypeOf(placed))) : placed;
-  board_[m.From()] = moved;
+  const PieceType placed_pt = TypeOf(placed);
+  const PieceType moved_pt = m.IsPromotion() ? RawType(placed_pt) : placed_pt;
+  const Piece moved = MakePiece(us, moved_pt);
+  board_[from] = moved;
   board_[to] = state.captured;
-  if (state.captured != kNoPiece) --hand_[us][RawType(TypeOf(state.captured))];
-  if (TypeOf(moved) == kKing) king_[us] = m.From();
+
+  by_color_[us] ^= from_bb | to_bb;
+  by_type_[placed_pt] ^= to_bb;
+  by_type_[moved_pt] |= from_bb;
+
+  if (state.captured != kNoPiece) {
+    const PieceType cap_pt = TypeOf(state.captured);
+    by_color_[Opponent(us)] |= to_bb;
+    by_type_[cap_pt] |= to_bb;
+    --hand_[us][RawType(cap_pt)];
+  }
+  if (moved_pt == kKing) king_[us] = from;
 }
 
 void Position::DoNullMove() {

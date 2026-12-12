@@ -208,7 +208,7 @@ TEST_CASE("NewGame clears what the previous game taught the search", "[search]")
   luna::Search search;
   // A small table so that the first 1000 slots hashfull samples get used.
   search.Tt().Resize(1);
-  search.Think(pos, DepthLimit(4));
+  search.Think(pos, DepthLimit(5));
   REQUIRE(search.Tt().HashFull() > 0);
 
   search.NewGame();

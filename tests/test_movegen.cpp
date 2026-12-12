@@ -6,6 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/attacks.hpp"
+#include "core/bitboard.hpp"
 #include "core/position.hpp"
 
 namespace {
@@ -313,6 +315,10 @@ TEST_CASE("IsPseudoLegal and IsLegal agree with GenerateLegal across all 16-bit 
       "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
       "7lk/9/8S/9/9/9/9/7L1/8K b LP 1",
       "4k4/9/9/4r4/4P4/9/9/9/4K4 b - 1",
+      // Single check with slider, pinned blocker, and hand drops (tests GenerateLegalEvasions).
+      "4k3r/9/9/4r4/2b1G4/9/9/9/4K4 b PGS 1",
+      // Double check (only king evasions legal).
+      "4k4/9/9/4r4/1b7/9/9/9/4K4 b RBGSP 1",
   };
   for (const char* sfen : sfens) {
     Position pos = FromSfen(sfen);
@@ -331,6 +337,55 @@ TEST_CASE("IsPseudoLegal and IsLegal agree with GenerateLegal across all 16-bit 
     for (uint32_t raw = 0; raw < 65536; ++raw) {
       const Move m = Move::FromRaw(static_cast<uint16_t>(raw));
       REQUIRE(luna::movegen::IsLegal(pos, m) == legal.Contains(m));
+    }
+  }
+}
+
+TEST_CASE("bitboard sliding attacks match ray walks across random occupancies", "[movegen][bb]") {
+  auto ray_walk = [](luna::Square sq, std::initializer_list<luna::Direction> dirs,
+                     luna::Bitboard occ) {
+    luna::Bitboard res;
+    for (const luna::Direction d : dirs) {
+      const luna::SquareList& line = luna::Ray(sq, d);
+      for (int i = 0; i < line.size; ++i) {
+        const luna::Square to = line.squares[i];
+        res.Set(to);
+        if (occ.Test(to)) break;
+      }
+    }
+    return res;
+  };
+
+  uint64_t rng = 0x123456789ABCDEF0ULL;
+  auto next64 = [&rng]() {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return rng * 0x2545F4914F6CDD1DULL;
+  };
+
+  for (luna::Square sq = 0; sq < luna::kSquareNb; ++sq) {
+    REQUIRE((luna::bb::kTables.diag_se[sq].mask_lo & luna::bb::kTables.diag_se[sq].mask_hi) == 0);
+    REQUIRE((luna::bb::kTables.diag_sw[sq].mask_lo & luna::bb::kTables.diag_sw[sq].mask_hi) == 0);
+  }
+
+  for (int trial = 0; trial < 64; ++trial) {
+    const luna::Bitboard occ =
+        trial == 0 ? luna::Bitboard{}
+                   : (trial == 1
+                          ? luna::Bitboard::All()
+                          : luna::Bitboard(next64() & luna::Bitboard::kLoMask,
+                                           next64() & luna::Bitboard::kHiMask));
+    for (luna::Square sq = 0; sq < luna::kSquareNb; ++sq) {
+      REQUIRE(luna::bb::RookAttacks(sq, occ) ==
+              ray_walk(sq, {luna::kNorth, luna::kSouth, luna::kEast, luna::kWest}, occ));
+      REQUIRE(luna::bb::BishopAttacks(sq, occ) ==
+              ray_walk(sq, {luna::kNorthEast, luna::kNorthWest, luna::kSouthEast, luna::kSouthWest},
+                       occ));
+      REQUIRE(luna::bb::LanceAttacks(luna::kBlack, sq, occ) ==
+              ray_walk(sq, {luna::kNorth}, occ));
+      REQUIRE(luna::bb::LanceAttacks(luna::kWhite, sq, occ) ==
+              ray_walk(sq, {luna::kSouth}, occ));
     }
   }
 }

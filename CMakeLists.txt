@@ -39,6 +39,7 @@ find_package(Threads REQUIRED)
 
 add_library(luna_engine
   src/core/attacks.cpp
+  src/core/bitboard.cpp
   src/core/move.cpp
   src/core/movegen.cpp
   src/core/perft.cpp

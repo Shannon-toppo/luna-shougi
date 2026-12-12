@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "core/bitboard.hpp"
 #include "core/move.hpp"
 #include "core/types.hpp"
 
@@ -48,6 +49,21 @@ class Position {
   int GamePly() const { return ply_; }
   Square KingSquare(Color c) const { return king_[c]; }
   uint64_t Key() const { return key_; }
+
+  Bitboard Occupied() const { return by_color_[kBlack] | by_color_[kWhite]; }
+  Bitboard Pieces(Color c) const { return by_color_[c]; }
+  Bitboard Pieces(PieceType pt) const { return by_type_[pt]; }
+  Bitboard Pieces(Color c, PieceType pt) const { return by_color_[c] & by_type_[pt]; }
+  Bitboard GoldLike(Color c) const {
+    return by_color_[c] & (by_type_[kGold] | by_type_[kProPawn] | by_type_[kProLance] |
+                           by_type_[kProKnight] | by_type_[kProSilver]);
+  }
+  Bitboard Rooks(Color c) const { return by_color_[c] & (by_type_[kRook] | by_type_[kDragon]); }
+  Bitboard Bishops(Color c) const { return by_color_[c] & (by_type_[kBishop] | by_type_[kHorse]); }
+
+  // Bitboard of all pieces of `by` attacking `sq` under occupancy `occ`.
+  Bitboard AttackersTo(Square sq, Color by, Bitboard occ) const;
+  Bitboard AttackersTo(Square sq, Color by) const { return AttackersTo(sq, by, Occupied()); }
 
   // Number of moves played through DoMove that can still be taken back.
   int UndoableMoves() const { return static_cast<int>(history_.size()); }
@@ -100,6 +116,8 @@ class Position {
   void Clear();
 
   std::array<Piece, kSquareNb> board_{};
+  std::array<Bitboard, kColorNb> by_color_{};
+  std::array<Bitboard, kPieceTypeNb> by_type_{};
   std::array<std::array<int, kPieceTypeNb>, kColorNb> hand_{};
   std::array<Square, kColorNb> king_{};
   Color side_ = kBlack;
