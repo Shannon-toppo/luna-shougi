@@ -116,7 +116,7 @@ int See(const Position& pos, Move m) {
     return best;
   };
 
-  std::array<int, kMaxSwaps> gain{};
+  std::array<int, kMaxSwaps> gain;
   const Piece victim = pos.PieceOn(to);
   gain[0] = victim == kNoPiece ? 0 : eval::CaptureValue(TypeOf(victim));
 
@@ -194,6 +194,32 @@ int See(const Position& pos, Move m) {
 }
 
 bool SeeGe(const Position& pos, Move m, int threshold) {
+  // Fast path: decide from the initial capture/promotion gain and the cost of
+  // losing the moved piece before scanning any rays on the board.
+  const Square to = m.To();
+  const Piece victim = pos.PieceOn(to);
+  int value = (victim == kNoPiece ? 0 : eval::CaptureValue(TypeOf(victim))) - threshold;
+
+  PieceType occupant;
+  if (m.IsDrop()) {
+    occupant = m.DroppedType();
+  } else {
+    const PieceType mover = TypeOf(pos.PieceOn(m.From()));
+    occupant = mover;
+    if (m.IsPromotion()) {
+      value += eval::PromotionGain(mover);
+      occupant = PromotedType(mover);
+    }
+  }
+
+  // Even an undefended capture/promotion fails to meet `threshold`.
+  if (value < 0) return false;
+
+  // A king on `to` stops the exchange in See(); otherwise, if we still meet
+  // `threshold` after losing `occupant` outright, no recapture can beat us.
+  if (occupant == kKing) return true;
+  if (value - eval::CaptureValue(occupant) >= 0) return true;
+
   return See(pos, m) >= threshold;
 }
 

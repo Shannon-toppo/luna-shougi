@@ -17,6 +17,7 @@ bool IsDigit(char c) {
 }  // namespace
 
 Position::Position() {
+  history_.reserve(512);
   SetSfen(kStartSfen);
 }
 

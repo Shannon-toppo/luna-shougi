@@ -380,14 +380,40 @@ def correct_biases(net: QuantizedNet, model, black, white, stm) -> dict:
     scales = (net.l1_bias_scale, HIDDEN_BIAS_SCALE, OUTPUT_BIAS_SCALE)
     names = ("l1_bias", "l2_bias", "l3_bias")
 
+    # Compute the feature-transformer activations once; bias correction only
+    # adjusts l1/l2/l3 biases, so rebuilding the FT output five times is pure
+    # wasted work.
+    black_arr = np.atleast_2d(np.asarray(black, dtype=np.int64))
+    white_arr = np.atleast_2d(np.asarray(white, dtype=np.int64))
+    stm_arr = np.atleast_1d(np.asarray(stm, dtype=np.int64))
+    black_half = accumulate(net, black_arr)
+    white_half = accumulate(net, white_arr)
+    pick = stm_arr[:, None] == 1
+    own = np.where(pick, white_half, black_half)
+    opponent = np.where(pick, black_half, white_half)
+    x0 = np.concatenate([_clipped_relu_16(own), _clipped_relu_16(opponent)], axis=1).astype(
+        np.int32
+    )
+    l1_w = net.l1_weight.astype(np.int32).T
+    l2_w = net.l2_weight.astype(np.int32).T
+    l3_w = net.l3_weight.astype(np.int32)
+
+    def run_dense():
+        l1 = x0 @ l1_w + net.l1_bias.astype(np.int32)
+        a1 = _clipped_relu_32(l1, net.l1_scale_bits).astype(np.int32)
+        l2 = a1 @ l2_w + net.l2_bias.astype(np.int32)
+        a2 = _clipped_relu_32(l2, WEIGHT_SCALE_BITS).astype(np.int32)
+        out = a2 @ l3_w + net.l3_bias.astype(np.int32)
+        return l1, l2, out
+
     def mean_output_error() -> float:
         """Where the network's score sits against the model's, in engine points."""
-        raw = forward(net, black, white, stm)[2]
+        raw = run_dense()[2]
         return float(np.mean(raw - OUTPUT_BIAS_SCALE * float_stages[2]) / FV_SCALE)
 
     report = {"before": mean_output_error()}
     for index, (name, scale) in enumerate(zip(names, scales)):
-        error = forward(net, black, white, stm)[index] - scale * float_stages[index]
+        error = run_dense()[index] - scale * float_stages[index]
         shift = np.rint(np.mean(error, axis=0))
         corrected = np.clip(getattr(net, name) - shift, info.min, info.max)
         setattr(net, name, corrected.astype(np.int32))

@@ -107,5 +107,8 @@ TEST_CASE("SEE agrees with the sign of every capture in a real position", "[see]
     const int first = luna::See(pos, moves[i]);
     const int again = luna::See(pos, moves[i]);
     REQUIRE(first == again);
+    for (const int threshold : {-500, -100, 0, 1, 100, 500, 1000}) {
+      REQUIRE(luna::SeeGe(pos, moves[i], threshold) == (first >= threshold));
+    }
   }
 }

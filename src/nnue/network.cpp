@@ -35,19 +35,13 @@ bool WriteBuffer(std::ostream& out, const AlignedBuffer<T>& buffer) {
   return static_cast<bool>(out);
 }
 
-uint8_t Clamp8(int32_t value, int scale_bits) {
-  const int32_t shifted = value >> scale_bits;
-  if (shifted < 0) return 0;
-  if (shifted > kActivationScale) return static_cast<uint8_t>(kActivationScale);
-  return static_cast<uint8_t>(shifted);
-}
-
 }  // namespace
 
 void Weights::Allocate() {
   ft_weight.Resize(kFeatureWeightCount);
   ft_bias.Resize(kTransformedDim);
   l1_weight.Resize(static_cast<size_t>(kL1Out) * kL1In);
+  l1_weight_sparse.Resize(static_cast<size_t>(kL1Out) * kL1In);
   l1_bias.Resize(kL1Out);
   l2_weight.Resize(static_cast<size_t>(kL2Out) * kL2In);
   l2_bias.Resize(kL2Out);
@@ -57,6 +51,7 @@ void Weights::Allocate() {
   std::memset(ft_weight.data(), 0, ft_weight.Bytes());
   std::memset(ft_bias.data(), 0, ft_bias.Bytes());
   std::memset(l1_weight.data(), 0, l1_weight.Bytes());
+  std::memset(l1_weight_sparse.data(), 0, l1_weight_sparse.Bytes());
   std::memset(l1_bias.data(), 0, l1_bias.Bytes());
   std::memset(l2_weight.data(), 0, l2_weight.Bytes());
   std::memset(l2_bias.data(), 0, l2_bias.Bytes());
@@ -68,7 +63,26 @@ void Weights::Allocate() {
 Weights& Network::Parameters() {
   if (!weights_.Allocated()) weights_.Allocate();
   loaded_ = true;
+  sparse_ready_ = false;
   return weights_;
+}
+
+void Network::PrepareSparseWeights() {
+  if (!weights_.Allocated()) return;
+  const int chunks = kL1In / 4;
+  int8_t* dst = weights_.l1_weight_sparse.data();
+  const int8_t* src = weights_.l1_weight.data();
+  for (int c = 0; c < chunks; ++c) {
+    for (int o = 0; o < kL1Out; ++o) {
+      const int8_t* row = src + static_cast<size_t>(o) * kL1In + static_cast<size_t>(c) * 4;
+      int8_t* out = dst + (static_cast<size_t>(c) * kL1Out + static_cast<size_t>(o)) * 4;
+      out[0] = row[0];
+      out[1] = row[1];
+      out[2] = row[2];
+      out[3] = row[3];
+    }
+  }
+  sparse_ready_ = true;
 }
 
 bool Network::ReadFrom(std::istream& in, std::string& error) {
@@ -129,6 +143,7 @@ bool Network::ReadFrom(std::istream& in, std::string& error) {
     return false;
   }
 
+  PrepareSparseWeights();
   loaded_ = true;
   return true;
 }
@@ -156,36 +171,39 @@ void Network::Refresh(Accumulator& acc,
                       Color perspective,
                       const BonaList& list,
                       Square king) const {
-  int16_t* half = acc.half[perspective].data();
-  std::memcpy(half, weights_.ft_bias.data(), kTransformedDim * sizeof(int16_t));
+  const int16_t* rows[kMaxActiveFeatures];
   for (int i = 0; i < list.size; ++i) {
     const BonaPiece bona = perspective == kBlack ? list.pieces[i] : InvertBona(list.pieces[i]);
-    AddRow(half, FeatureRow(FeatureIndex(king, bona)), kTransformedDim);
+    rows[i] = FeatureRow(FeatureIndex(king, bona));
   }
+  RefreshRows(acc.half[perspective].data(), weights_.ft_bias.data(), rows, list.size,
+              kTransformedDim);
 }
 
 int Network::Propagate(const Accumulator& acc, Color side_to_move) const {
   // The side to move goes first, always. The network is trained that way, and
   // it is the only thing that tells it whose turn it is.
-  alignas(kSimdAlignment) std::array<uint8_t, kL1In> input{};
+  alignas(kSimdAlignment) std::array<uint8_t, kL1In> input;
   ClippedRelu(acc.half[side_to_move].data(), input.data(), kTransformedDim);
   ClippedRelu(
       acc.half[Opponent(side_to_move)].data(), input.data() + kTransformedDim, kTransformedDim);
 
-  alignas(kSimdAlignment) std::array<int32_t, kL1Out> l1{};
-  Affine(
-      weights_.l1_weight.data(), weights_.l1_bias.data(), input.data(), l1.data(), kL1In, kL1Out);
-  // L1's shift is the file's, L2's is fixed. Reading it out of the weights on
-  // every evaluation rather than baking it in is 32 shifts by a value already
-  // in a register, and bench shows no difference.
+  alignas(kSimdAlignment) std::array<int32_t, kL1Out> l1;
+  if (sparse_ready_ && kL1Out == 32) {
+    AffineSparse32(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
+                   l1.data(), kL1In);
+  } else {
+    Affine(
+        weights_.l1_weight.data(), weights_.l1_bias.data(), input.data(), l1.data(), kL1In, kL1Out);
+  }
   const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
-  alignas(kSimdAlignment) std::array<uint8_t, kL1Out> a1{};
-  for (int i = 0; i < kL1Out; ++i) a1[i] = Clamp8(l1[i], l1_scale_bits);
+  alignas(kSimdAlignment) std::array<uint8_t, kL1Out> a1;
+  ClippedRelu32(l1.data(), a1.data(), kL1Out, l1_scale_bits);
 
-  alignas(kSimdAlignment) std::array<int32_t, kL2Out> l2{};
+  alignas(kSimdAlignment) std::array<int32_t, kL2Out> l2;
   Affine(weights_.l2_weight.data(), weights_.l2_bias.data(), a1.data(), l2.data(), kL2In, kL2Out);
-  alignas(kSimdAlignment) std::array<uint8_t, kL2Out> a2{};
-  for (int i = 0; i < kL2Out; ++i) a2[i] = Clamp8(l2[i], kWeightScaleBits);
+  alignas(kSimdAlignment) std::array<uint8_t, kL2Out> a2;
+  ClippedRelu32(l2.data(), a2.data(), kL2Out, kWeightScaleBits);
 
   int32_t out = 0;
   Affine(weights_.l3_weight.data(), weights_.l3_bias.data(), a2.data(), &out, kL3In, 1);

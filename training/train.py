@@ -118,12 +118,20 @@ def explicitly_given(argv: list[str]) -> set[str]:
 
 
 def to_device(batch: dataset.Batch, device: torch.device):
+    pin = device.type == "cuda"
+
+    def move(array: np.ndarray, dtype: torch.dtype) -> torch.Tensor:
+        tensor = torch.as_tensor(array, dtype=dtype)
+        if pin:
+            tensor = tensor.pin_memory()
+        return tensor.to(device, non_blocking=pin)
+
     return (
-        torch.from_numpy(batch.black.astype(np.int64)).to(device, non_blocking=True),
-        torch.from_numpy(batch.white.astype(np.int64)).to(device, non_blocking=True),
-        torch.from_numpy(batch.side_to_move.astype(np.float32)).to(device, non_blocking=True),
-        torch.from_numpy(batch.score.astype(np.float32)).to(device, non_blocking=True),
-        torch.from_numpy(batch.result.astype(np.float32)).to(device, non_blocking=True),
+        move(batch.black, torch.int64),
+        move(batch.white, torch.int64),
+        move(batch.side_to_move, torch.float32),
+        move(batch.score, torch.float32),
+        move(batch.result, torch.float32),
     )
 
 
@@ -295,7 +303,7 @@ def main(argv: list[str]) -> int:
         if total:
             print(f"  {total} weights had to be clipped to fit the quantization: {clipped}")
 
-    running_loss = 0.0
+    running_loss = torch.zeros((), dtype=torch.float64, device=device)
     running_count = 0
     started = time.time()
     stopped_early = False
@@ -350,11 +358,11 @@ def main(argv: list[str]) -> int:
                     average.lerp_(current, 1.0 - args.ema_decay)
 
         step += 1
-        running_loss += float(loss.detach())
+        running_loss += loss.detach()
         running_count += 1
 
         if step % args.log_every == 0:
-            average = running_loss / max(1, running_count)
+            average = float(running_loss.item()) / max(1, running_count)
             rate = step / max(1e-9, time.time() - started)
             record = {
                 "step": step,
@@ -368,7 +376,7 @@ def main(argv: list[str]) -> int:
                 f"lr {record['lr']:.2e}  {rate:.1f} steps/s"
             )
             log(record)
-            running_loss = 0.0
+            running_loss.zero_()
             running_count = 0
 
         if step % args.val_every == 0:

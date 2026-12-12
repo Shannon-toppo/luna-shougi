@@ -197,6 +197,25 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
     nnue::SubRow(vector_acc.data(), row.data(), kDim);
     nnue::reference::SubRow(scalar_acc.data(), row.data(), kDim);
     REQUIRE(vector_acc == scalar_acc);
+
+    std::vector<int16_t> sub1(kDim), add1(kDim);
+    for (int i = 0; i < kDim; ++i) {
+      sub1[static_cast<size_t>(i)] = static_cast<int16_t>(rng.Range(-2000, 2000));
+      add1[static_cast<size_t>(i)] = static_cast<int16_t>(rng.Range(-2000, 2000));
+    }
+    std::vector<int16_t> fused_vec(kDim), fused_ref(kDim);
+    nnue::UpdateSubAdd(fused_vec.data(), vector_acc.data(), row.data(), add1.data(), kDim);
+    nnue::reference::UpdateSubAdd(
+        fused_ref.data(), vector_acc.data(), row.data(), add1.data(), kDim);
+    REQUIRE(fused_vec == fused_ref);
+
+    nnue::UpdateSub2Add2(
+        fused_vec.data(), vector_acc.data(), row.data(), sub1.data(), add1.data(), sub1.data(),
+        kDim);
+    nnue::reference::UpdateSub2Add2(
+        fused_ref.data(), vector_acc.data(), row.data(), sub1.data(), add1.data(), sub1.data(),
+        kDim);
+    REQUIRE(fused_vec == fused_ref);
   }
 
   SECTION("clipped relu, including both ends of the clamp") {
@@ -209,6 +228,43 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
     nnue::ClippedRelu(in.data(), vector_out.data(), kDim);
     nnue::reference::ClippedRelu(in.data(), scalar_out.data(), kDim);
     REQUIRE(vector_out == scalar_out);
+
+    std::vector<int32_t> in32(nnue::kL1Out);
+    for (int i = 0; i < nnue::kL1Out; ++i)
+      in32[static_cast<size_t>(i)] = rng.Range(-200000, 200000);
+    std::vector<uint8_t> v32(nnue::kL1Out), s32(nnue::kL1Out);
+    for (int shift : {6, 7}) {
+      nnue::ClippedRelu32(in32.data(), v32.data(), nnue::kL1Out, shift);
+      nnue::reference::ClippedRelu32(in32.data(), s32.data(), nnue::kL1Out, shift);
+      REQUIRE(v32 == s32);
+    }
+  }
+
+  SECTION("sparse L1 affine matches dense reference") {
+    constexpr int kIn = nnue::kL1In;
+    constexpr int kOut = nnue::kL1Out;
+    std::vector<int8_t> weights(static_cast<size_t>(kIn) * kOut);
+    std::vector<int8_t> transposed(static_cast<size_t>(kIn) * kOut);
+    std::vector<int32_t> biases(kOut);
+    std::vector<uint8_t> input(kIn, 0);
+    for (auto& w : weights) w = static_cast<int8_t>(rng.Range(-128, 127));
+    for (auto& b : biases) b = rng.Range(-100000, 100000);
+    // Sparse input (~80% zeros) plus non-zero edge cases.
+    for (int i = 0; i < kIn; ++i) {
+      if (rng.Range(0, 4) == 0) input[static_cast<size_t>(i)] = static_cast<uint8_t>(rng.Range(1, 127));
+    }
+    for (int c = 0; c < kIn / 4; ++c) {
+      for (int o = 0; o < kOut; ++o) {
+        for (int k = 0; k < 4; ++k) {
+          transposed[(static_cast<size_t>(c) * kOut + o) * 4 + k] =
+              weights[static_cast<size_t>(o) * kIn + c * 4 + k];
+        }
+      }
+    }
+    std::vector<int32_t> sparse_out(kOut), scalar_out(kOut);
+    nnue::AffineSparse32(transposed.data(), biases.data(), input.data(), sparse_out.data(), kIn);
+    nnue::reference::Affine(weights.data(), biases.data(), input.data(), scalar_out.data(), kIn, kOut);
+    REQUIRE(sparse_out == scalar_out);
   }
 
   SECTION("affine layers at every shape the network uses") {
