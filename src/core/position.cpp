@@ -1,8 +1,7 @@
 #include "core/position.hpp"
 
 #include <cctype>
-#include <exception>
-#include <sstream>
+#include <string_view>
 
 #include "core/attacks.hpp"
 #include "core/zobrist.hpp"
@@ -12,6 +11,44 @@ namespace {
 
 bool IsDigit(char c) {
   return c >= '0' && c <= '9';
+}
+
+bool NextToken(std::string_view& sv, std::string_view& token) {
+  size_t i = 0;
+  while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t' || sv[i] == '\r' || sv[i] == '\n')) ++i;
+  if (i >= sv.size()) {
+    sv = {};
+    return false;
+  }
+  size_t j = i;
+  while (j < sv.size() && sv[j] != ' ' && sv[j] != '\t' && sv[j] != '\r' && sv[j] != '\n') ++j;
+  token = sv.substr(i, j - i);
+  sv.remove_prefix(j);
+  return true;
+}
+
+bool ParsePositiveInt(std::string_view sv, int& out) {
+  if (sv.empty()) return false;
+  int64_t val = 0;
+  for (const char ch : sv) {
+    if (!IsDigit(ch)) return false;
+    val = val * 10 + (ch - '0');
+    if (val > 1'000'000'000) return false;
+  }
+  if (val < 1) return false;
+  out = static_cast<int>(val);
+  return true;
+}
+
+char* WriteUInt(char* p, int val) {
+  char tmp[12];
+  int n = 0;
+  do {
+    tmp[n++] = static_cast<char>('0' + (val % 10));
+    val /= 10;
+  } while (val > 0);
+  while (n > 0) *p++ = tmp[--n];
+  return p;
 }
 
 }  // namespace
@@ -32,14 +69,14 @@ void Position::Clear() {
 }
 
 bool Position::SetSfen(const std::string& sfen) {
-  std::istringstream iss(sfen);
-  std::string board_field;
-  std::string side_field;
-  std::string hand_field;
-  std::string ply_field;
-  if (!(iss >> board_field >> side_field)) return false;
-  if (!(iss >> hand_field)) hand_field = "-";
-  if (!(iss >> ply_field)) ply_field = "1";
+  std::string_view sv(sfen);
+  std::string_view board_field;
+  std::string_view side_field;
+  std::string_view hand_field;
+  std::string_view ply_field;
+  if (!NextToken(sv, board_field) || !NextToken(sv, side_field)) return false;
+  if (!NextToken(sv, hand_field)) hand_field = "-";
+  if (!NextToken(sv, ply_field)) ply_field = "1";
 
   // Parse into locals so a malformed SFEN leaves the position untouched.
   std::array<Piece, kSquareNb> board{};
@@ -74,7 +111,7 @@ bool Position::SetSfen(const std::string& sfen) {
       pt = PromotedType(pt);
       promoted = false;
     }
-    const Color color = std::isupper(static_cast<unsigned char>(ch)) ? kBlack : kWhite;
+    const Color color = (ch >= 'A' && ch <= 'Z') ? kBlack : kWhite;
     board[(rank - 1) * 9 + column] = MakePiece(color, pt);
     ++column;
   }
@@ -93,7 +130,7 @@ bool Position::SetSfen(const std::string& sfen) {
       }
       const PieceType pt = PieceTypeFromChar(ch);
       if (pt == kNoPieceType || pt == kKing) return false;
-      const Color color = std::isupper(static_cast<unsigned char>(ch)) ? kBlack : kWhite;
+      const Color color = (ch >= 'A' && ch <= 'Z') ? kBlack : kWhite;
       hand[color][pt] += (count == 0 ? 1 : count);
       if (hand[color][pt] > zobrist::kMaxHandCount) return false;
       count = 0;
@@ -102,13 +139,7 @@ bool Position::SetSfen(const std::string& sfen) {
   }
 
   int ply = 1;
-  try {
-    size_t consumed = 0;
-    ply = std::stoi(ply_field, &consumed);
-    if (consumed != ply_field.size() || ply < 1) return false;
-  } catch (const std::exception&) {
-    return false;
-  }
+  if (!ParsePositiveInt(ply_field, ply)) return false;
 
   Clear();
   board_ = board;
@@ -124,49 +155,53 @@ bool Position::SetSfen(const std::string& sfen) {
 }
 
 std::string Position::ToSfen() const {
-  std::string sfen;
-  for (int rank = 1; rank <= 9; ++rank) {
+  // Worst-case SFEN is well under 180 bytes (81 squares * 2 chars + 8 slashes
+  // + side + hands + ply). Writing directly into a stack buffer avoids dozens
+  // of temporary std::string allocations per position.
+  char buf[224];
+  char* out = buf;
+
+  for (int rank = 0; rank < 9; ++rank) {
     int empty = 0;
-    for (int file = 9; file >= 1; --file) {
-      const Piece p = board_[MakeSquare(file, rank)];
+    const int base = rank * 9;
+    for (int col = 0; col < 9; ++col) {
+      const Piece p = board_[base + col];
       if (p == kNoPiece) {
         ++empty;
         continue;
       }
       if (empty > 0) {
-        sfen += static_cast<char>('0' + empty);
+        *out++ = static_cast<char>('0' + empty);
         empty = 0;
       }
-      std::string letters = PieceTypeToSfen(TypeOf(p));
-      if (ColorOf(p) == kWhite) {
-        letters.back() =
-            static_cast<char>(std::tolower(static_cast<unsigned char>(letters.back())));
-      }
-      sfen += letters;
+      const PieceType pt = TypeOf(p);
+      if (IsPromotedType(pt)) *out++ = '+';
+      const char letter = PieceTypeToChar(RawType(pt));
+      *out++ = ColorOf(p) == kBlack ? letter : static_cast<char>(letter + ('a' - 'A'));
     }
-    if (empty > 0) sfen += static_cast<char>('0' + empty);
-    if (rank != 9) sfen += '/';
+    if (empty > 0) *out++ = static_cast<char>('0' + empty);
+    if (rank != 8) *out++ = '/';
   }
 
-  sfen += side_ == kBlack ? " b " : " w ";
+  *out++ = ' ';
+  *out++ = side_ == kBlack ? 'b' : 'w';
+  *out++ = ' ';
 
-  std::string hands;
+  char* const hand_start = out;
   for (const Color color : {kBlack, kWhite}) {
     for (const PieceType pt : kHandTypes) {
       const int count = hand_[color][pt];
       if (count == 0) continue;
-      if (count > 1) hands += std::to_string(count);
+      if (count > 1) out = WriteUInt(out, count);
       const char letter = PieceTypeToChar(pt);
-      hands += color == kBlack
-                   ? letter
-                   : static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+      *out++ = color == kBlack ? letter : static_cast<char>(letter + ('a' - 'A'));
     }
   }
-  sfen += hands.empty() ? "-" : hands;
+  if (out == hand_start) *out++ = '-';
 
-  sfen += ' ';
-  sfen += std::to_string(ply_);
-  return sfen;
+  *out++ = ' ';
+  out = WriteUInt(out, ply_);
+  return std::string(buf, static_cast<size_t>(out - buf));
 }
 
 uint64_t Position::ComputeKey() const {

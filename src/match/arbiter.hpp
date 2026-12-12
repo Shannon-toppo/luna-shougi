@@ -90,6 +90,9 @@ class Arbiter {
   bool Over() const {
     return status_.outcome != Outcome::kInProgress;
   }
+  bool InCheck() const {
+    return !in_check_.empty() && in_check_.back();
+  }
 
   const MoveList& LegalMoves() const {
     return legal_;

@@ -960,6 +960,12 @@ void Search::SetThreads(int count) {
 }
 
 void Search::NewGame() {
+  tt_.Clear();
+  for (std::unique_ptr<Worker>& worker : workers_) worker->NewGame();
+  nnue::ClearCache();
+}
+
+void Search::NewPosition() {
   tt_.Reset();
   for (std::unique_ptr<Worker>& worker : workers_) worker->NewGame();
   nnue::ClearCache();
@@ -997,22 +1003,24 @@ std::string Search::BuildInfoLine(const SearchResult& result) const {
 }
 
 SearchResult Search::Think(Position& pos, const SearchLimits& limits) {
+  MoveList root_moves;
+  movegen::GenerateLegal(pos, root_moves);
+  if (root_moves.Empty()) {
+    stop_.store(false, std::memory_order_relaxed);
+    return SearchResult{};
+  }
+  return Think(pos, limits, root_moves[0]);
+}
+
+SearchResult Search::Think(const Position& pos, const SearchLimits& limits, Move fallback) {
   limits_ = limits;
   budget_ = ComputeTimeBudget(limits, pos.SideToMove());
   start_ = std::chrono::steady_clock::now();
 
   tt_.NewSearch();
 
-  SearchResult result;
-  MoveList root_moves;
-  movegen::GenerateLegal(pos, root_moves);
-  if (root_moves.Empty()) {
-    stop_.store(false, std::memory_order_relaxed);
-    return result;
-  }
-
   // Whatever happens from here on, there is a move to return.
-  for (std::unique_ptr<Worker>& worker : workers_) worker->Prepare(pos, root_moves[0]);
+  for (std::unique_ptr<Worker>& worker : workers_) worker->Prepare(pos, fallback);
 
   const int max_depth = limits.depth > 0 ? std::min(limits.depth, kMaxDepth) : kMaxDepth;
 
@@ -1020,7 +1028,7 @@ SearchResult Search::Think(Position& pos, const SearchLimits& limits) {
   workers_[0]->Iterate(max_depth);
   pool_->Wait();
 
-  result = workers_[0]->Result();
+  SearchResult result = workers_[0]->Result();
   result.nodes = TotalNodes();
   result.time_ms = ElapsedMs();
 
