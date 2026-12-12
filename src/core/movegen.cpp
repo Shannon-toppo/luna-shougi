@@ -3,13 +3,10 @@
 #include <bit>
 
 #include "core/attacks.hpp"
+#include "core/bitboard.hpp"
 
 namespace luna::movegen {
 namespace {
-
-Direction LowestDirection(uint8_t mask) {
-  return static_cast<Direction>(std::countr_zero(mask));
-}
 
 // A move to `to` is worth generating without promotion only if the piece would
 // still have somewhere to go afterwards (行きどころのない駒).
@@ -41,168 +38,24 @@ void AddCaptureOrPromotion(Color us, PieceType pt, Square from, Square to, bool 
   if (is_capture && CanStayUnpromoted(us, pt, to)) out.Add(Move::Normal(from, to, false));
 }
 
-void AddQuietBoardMove(Color us, PieceType pt, Square from, Square to, MoveList& out) {
-  if (CanStayUnpromoted(us, pt, to)) out.Add(Move::Normal(from, to, false));
+Bitboard PawnFilesMask(const Position& pos, Color us) {
+  Bitboard files;
+  Bitboard pawns = pos.Pieces(us, kPawn);
+  while (pawns.Any()) files |= bb::FileBb(ColumnOf(pawns.PopLsb()));
+  return files;
 }
 
-void GeneratePieceMoves(const Position& pos, Color us, Square from, MoveList& out) {
-  const PieceType pt = TypeOf(pos.PieceOn(from));
+void GenerateDropsOn(const Position& pos, Color us, Bitboard targets, MoveList& out) {
+  if (targets.Empty()) return;
 
-  for (uint8_t steps = StepDirections(us, pt); steps != 0; steps &= steps - 1) {
-    const Direction d = LowestDirection(steps);
-    const Square to = Neighbor(from, d);
-    if (to == kSquareNone) continue;
-    const Piece target = pos.PieceOn(to);
-    if (target != kNoPiece && ColorOf(target) == us) continue;
-    AddBoardMove(us, pt, from, to, out);
-  }
-
-  for (uint8_t slides = SlideDirections(us, pt); slides != 0; slides &= slides - 1) {
-    const Direction d = LowestDirection(slides);
-    const SquareList& line = Ray(from, d);
-    for (int i = 0; i < line.size; ++i) {
-      const Square to = line.squares[i];
-      const Piece target = pos.PieceOn(to);
-      if (target != kNoPiece) {
-        if (ColorOf(target) != us) AddBoardMove(us, pt, from, to, out);
-        break;
-      }
-      AddBoardMove(us, pt, from, to, out);
-    }
-  }
-
-  if (pt == kKnight) {
-    for (const uint8_t to : KnightAttacks(us, from)) {
-      const Piece target = pos.PieceOn(to);
-      if (target != kNoPiece && ColorOf(target) == us) continue;
-      AddBoardMove(us, pt, from, to, out);
-    }
-  }
-}
-
-void GeneratePieceCaptures(const Position& pos, Color us, Square from, MoveList& out) {
-  const PieceType pt = TypeOf(pos.PieceOn(from));
-
-  for (uint8_t steps = StepDirections(us, pt); steps != 0; steps &= steps - 1) {
-    const Direction d = LowestDirection(steps);
-    const Square to = Neighbor(from, d);
-    if (to == kSquareNone) continue;
-    const Piece target = pos.PieceOn(to);
-    if (target != kNoPiece && ColorOf(target) == us) continue;
-    AddCaptureOrPromotion(us, pt, from, to, target != kNoPiece, out);
-  }
-
-  for (uint8_t slides = SlideDirections(us, pt); slides != 0; slides &= slides - 1) {
-    const Direction d = LowestDirection(slides);
-    const SquareList& line = Ray(from, d);
-    for (int i = 0; i < line.size; ++i) {
-      const Square to = line.squares[i];
-      const Piece target = pos.PieceOn(to);
-      if (target != kNoPiece) {
-        if (ColorOf(target) != us) AddCaptureOrPromotion(us, pt, from, to, true, out);
-        break;
-      }
-      AddCaptureOrPromotion(us, pt, from, to, false, out);
-    }
-  }
-
-  if (pt == kKnight) {
-    for (const uint8_t to : KnightAttacks(us, from)) {
-      const Piece target = pos.PieceOn(to);
-      if (target != kNoPiece && ColorOf(target) == us) continue;
-      AddCaptureOrPromotion(us, pt, from, to, target != kNoPiece, out);
-    }
-  }
-}
-
-void GeneratePieceQuiets(const Position& pos, Color us, Square from, MoveList& out) {
-  const PieceType pt = TypeOf(pos.PieceOn(from));
-
-  for (uint8_t steps = StepDirections(us, pt); steps != 0; steps &= steps - 1) {
-    const Direction d = LowestDirection(steps);
-    const Square to = Neighbor(from, d);
-    if (to == kSquareNone) continue;
-    if (pos.PieceOn(to) != kNoPiece) continue;
-    AddQuietBoardMove(us, pt, from, to, out);
-  }
-
-  for (uint8_t slides = SlideDirections(us, pt); slides != 0; slides &= slides - 1) {
-    const Direction d = LowestDirection(slides);
-    const SquareList& line = Ray(from, d);
-    for (int i = 0; i < line.size; ++i) {
-      const Square to = line.squares[i];
-      if (pos.PieceOn(to) != kNoPiece) break;
-      AddQuietBoardMove(us, pt, from, to, out);
-    }
-  }
-
-  if (pt == kKnight) {
-    for (const uint8_t to : KnightAttacks(us, from)) {
-      if (pos.PieceOn(to) != kNoPiece) continue;
-      AddQuietBoardMove(us, pt, from, to, out);
-    }
-  }
-}
-
-void GenerateDrops(const Position& pos, Color us, MoveList& out) {
-  bool any_hand = false;
-  for (const PieceType pt : kHandTypes) {
-    if (pos.HandCount(us, pt) > 0) {
-      any_hand = true;
-      break;
-    }
-  }
-  if (!any_hand) return;
-
-  const Piece own_pawn = MakePiece(us, kPawn);
   const bool have_pawn = pos.HandCount(us, kPawn) > 0;
-
-  // Gather empty squares once and track files with an unpromoted pawn (二歩).
-  uint8_t empty_squares[kSquareNb];
-  int empty_count = 0;
-  bool file_has_pawn[9] = {};
-  for (Square sq = 0; sq < kSquareNb; ++sq) {
-    const Piece p = pos.PieceOn(sq);
-    if (p == kNoPiece) {
-      empty_squares[empty_count++] = static_cast<uint8_t>(sq);
-    } else if (have_pawn && p == own_pawn) {
-      file_has_pawn[ColumnOf(sq)] = true;
-    }
-  }
+  const Bitboard pawn_files = have_pawn ? PawnFilesMask(pos, us) : Bitboard{};
 
   for (const PieceType pt : kHandTypes) {
     if (pos.HandCount(us, pt) == 0) continue;
-
-    Square min_sq = 0;
-    Square max_sq = kSquareNb - 1;
-    if (pt == kPawn || pt == kLance) {
-      if (us == kBlack)
-        min_sq = 9;
-      else
-        max_sq = kSquareNb - 10;
-    } else if (pt == kKnight) {
-      if (us == kBlack)
-        min_sq = 18;
-      else
-        max_sq = kSquareNb - 19;
-    }
-
-    if (pt == kPawn) {
-      for (int i = 0; i < empty_count; ++i) {
-        const Square to = empty_squares[i];
-        if (to < min_sq) continue;
-        if (to > max_sq) break;
-        if (file_has_pawn[ColumnOf(to)]) continue;
-        out.Add(Move::Drop(pt, to));
-      }
-    } else {
-      for (int i = 0; i < empty_count; ++i) {
-        const Square to = empty_squares[i];
-        if (to < min_sq) continue;
-        if (to > max_sq) break;
-        out.Add(Move::Drop(pt, to));
-      }
-    }
+    Bitboard dst = targets & bb::DropMask(us, pt);
+    if (pt == kPawn) dst = AndNot(dst, pawn_files);
+    while (dst.Any()) out.Add(Move::Drop(pt, dst.PopLsb()));
   }
 }
 
@@ -214,6 +67,96 @@ bool CheckMoveLegalityFull(Position& pos, Move m, Color us) {
   }
   pos.UndoMove();
   return legal;
+}
+
+// Computes pinned pieces bitboard for `us`. Works both in and out of check:
+// when in check, any friendly piece pinned by a non-checking slider cannot
+// move to block/capture the checker without uncovering a second check.
+Bitboard PinnedBitboard(const Position& pos, Color us, Square ksq) {
+  Bitboard pinned;
+  if (ksq == kSquareNone) return pinned;
+  const Color them = Opponent(us);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+
+  Bitboard snipers = (bb::RookAttacks(ksq, Bitboard{}) & pos.Rooks(them)) |
+                     (bb::BishopAttacks(ksq, Bitboard{}) & pos.Bishops(them)) |
+                     (bb::LanceAttacks(us, ksq, Bitboard{}) & pos.Pieces(them, kLance));
+  while (snipers.Any()) {
+    const Square s = snipers.PopLsb();
+    const Bitboard between = bb::Between(ksq, s) & occ;
+    if (between.Any() && !between.MoreThanOne() && (between & own).Any()) {
+      pinned |= between;
+    }
+  }
+  return pinned;
+}
+
+// Direct legal evasion generator when `us` is in check. Avoids generating
+// irrelevant moves/drops and avoids DoMove/UndoMove for every move except a
+// rare checking pawn-drop block (打ち歩詰め).
+void GenerateLegalEvasions(Position& pos, MoveList& out) {
+  const Color us = pos.SideToMove();
+  const Color them = Opponent(us);
+  const Square ksq = pos.KingSquare(us);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+  const Bitboard checkers = pos.AttackersTo(ksq, them, occ);
+
+  // 1. King moves to any square not occupied by us and not attacked by `them`
+  //    once our king vacates `ksq` (handles sliding x-ray through `ksq`).
+  const Bitboard occ_no_king = occ ^ bb::SquareBb(ksq);
+  Bitboard king_dst = AndNot(bb::StepAttack(us, kKing, ksq), own);
+  while (king_dst.Any()) {
+    const Square to = king_dst.PopLsb();
+    if (pos.AttackersTo(to, them, occ_no_king).Empty()) {
+      out.Add(Move::Normal(ksq, to, false));
+    }
+  }
+
+  // 2. Double check: only king evasions can be legal.
+  if (checkers.MoreThanOne()) return;
+
+  // 3. Single check: capture the checker or interpose on the ray between king
+  //    and checker with any unpinned non-king piece or drop.
+  const Square checker_sq = checkers.Lsb();
+  const Bitboard between = bb::Between(ksq, checker_sq);
+  const Bitboard target = between | bb::SquareBb(checker_sq);
+  const Bitboard pinned = PinnedBitboard(pos, us, ksq);
+
+  Bitboard movers = AndNot(own, bb::SquareBb(ksq) | pinned);
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    Bitboard dst = bb::PieceAttacks(us, pt, from, occ) & target;
+    while (dst.Any()) AddBoardMove(us, pt, from, dst.PopLsb(), out);
+  }
+
+  if (between.Any()) {
+    const Square enemy_king = pos.KingSquare(them);
+    const Square pawn_check_sq =
+        enemy_king == kSquareNone ? kSquareNone : Neighbor(enemy_king, us == kBlack ? kSouth : kNorth);
+
+    const bool have_pawn = pos.HandCount(us, kPawn) > 0;
+    const Bitboard pawn_files = have_pawn ? PawnFilesMask(pos, us) : Bitboard{};
+
+    for (const PieceType pt : kHandTypes) {
+      if (pos.HandCount(us, pt) == 0) continue;
+      Bitboard dst = between & bb::DropMask(us, pt);
+      if (pt == kPawn) dst = AndNot(dst, pawn_files);
+      while (dst.Any()) {
+        const Square to = dst.PopLsb();
+        const Move m = Move::Drop(pt, to);
+        if (pt == kPawn && to == pawn_check_sq) {
+          pos.DoMove(m);
+          const bool legal = !IsCheckmate(pos);
+          pos.UndoMove();
+          if (!legal) continue;
+        }
+        out.Add(m);
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -231,25 +174,17 @@ PinInfo ComputePins(const Position& pos, Color us) {
 
   if (info.own_king == kSquareNone) return info;
 
-  for (int d = 0; d < kDirectionNb; ++d) {
-    const SquareList& line = Ray(info.own_king, static_cast<Direction>(d));
-    Square friendly_sq = kSquareNone;
-    for (int i = 0; i < line.size; ++i) {
-      const Square sq = line.squares[i];
-      const Piece p = pos.PieceOn(sq);
-      if (p == kNoPiece) continue;
-      if (ColorOf(p) == us) {
-        if (friendly_sq != kSquareNone) break;  // Two friendly pieces block the ray.
-        friendly_sq = sq;
-      } else {
-        if (friendly_sq != kSquareNone) {
-          const Direction back = Opposite(static_cast<Direction>(d));
-          if ((SlideDirections(them, TypeOf(p)) >> back) & 1) {
-            info.pin_dir[friendly_sq] = static_cast<int8_t>(d);
-          }
-        }
-        break;
-      }
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+  Bitboard snipers = (bb::RookAttacks(info.own_king, Bitboard{}) & pos.Rooks(them)) |
+                     (bb::BishopAttacks(info.own_king, Bitboard{}) & pos.Bishops(them)) |
+                     (bb::LanceAttacks(us, info.own_king, Bitboard{}) & pos.Pieces(them, kLance));
+  while (snipers.Any()) {
+    const Square s = snipers.PopLsb();
+    const Bitboard between = bb::Between(info.own_king, s) & occ;
+    if (between.Any() && !between.MoreThanOne() && (between & own).Any()) {
+      const Square pinned_sq = between.Lsb();
+      info.pin_dir[pinned_sq] = DirectionBetween(info.own_king, s);
     }
   }
   return info;
@@ -257,8 +192,6 @@ PinInfo ComputePins(const Position& pos, Color us) {
 
 bool IsMoveLegalNotInCheck(Position& pos, Move m, const PinInfo& pins) {
   if (m.IsDrop()) {
-    // A drop can never uncover a check on our own king; only a pawn drop in
-    // front of the enemy king can be illegal (打ち歩詰め).
     if (m.DroppedType() == kPawn && m.To() == pins.pawn_check_sq) {
       pos.DoMove(m);
       const bool legal = !IsCheckmate(pos);
@@ -270,18 +203,14 @@ bool IsMoveLegalNotInCheck(Position& pos, Move m, const PinInfo& pins) {
 
   const Square from = m.From();
   if (from == pins.own_king) {
-    const Color us = pos.SideToMove();
-    pos.DoMove(m);
-    const bool legal = !pos.IsKingAttacked(us);
-    pos.UndoMove();
-    return legal;
+    const Color them = Opponent(pos.SideToMove());
+    const Bitboard occ_no_king = pos.Occupied() ^ bb::SquareBb(from);
+    return pos.AttackersTo(m.To(), them, occ_no_king).Empty();
   }
 
   const int8_t pin = pins.pin_dir[from];
   if (pin < 0) return true;
 
-  // A pinned piece may only move along the pin ray (toward or away from the
-  // king). Comparing DirectionBetween against `pin` and `Opposite(pin)` is O(1).
   const int8_t move_dir = DirectionBetween(from, m.To());
   return move_dir == pin || move_dir == static_cast<int8_t>(Opposite(static_cast<Direction>(pin)));
 }
@@ -299,18 +228,8 @@ bool IsPseudoLegal(const Position& pos, Move m) {
     if (pt < kPawn || pt > kGold) return false;
     if (pos.HandCount(us, pt) <= 0) return false;
     if (pos.PieceOn(to) != kNoPiece) return false;
-
-    const int rank = RelativeRankOf(us, to);
-    if ((pt == kPawn || pt == kLance) && rank < 2) return false;
-    if (pt == kKnight && rank < 3) return false;
-
-    if (pt == kPawn) {
-      const Piece own_pawn = MakePiece(us, kPawn);
-      const int col = ColumnOf(to);
-      for (int sq = col; sq < kSquareNb; sq += 9) {
-        if (pos.PieceOn(sq) == own_pawn) return false;
-      }
-    }
+    if (!bb::DropMask(us, pt).Test(to)) return false;
+    if (pt == kPawn && (pos.Pieces(us, kPawn) & bb::FileBb(ColumnOf(to))).Any()) return false;
     return true;
   }
 
@@ -331,76 +250,125 @@ bool IsPseudoLegal(const Position& pos, Move m) {
     if (!CanStayUnpromoted(us, pt, to)) return false;
   }
 
-  if (pt == kKnight) {
-    for (const uint8_t sq : KnightAttacks(us, from)) {
-      if (sq == to) return true;
-    }
-    return false;
-  }
-
-  const int8_t d = DirectionBetween(from, to);
-  if (d < 0) return false;
-
-  const Direction dir = static_cast<Direction>(d);
-  if (Neighbor(from, dir) == to) {
-    return (((StepDirections(us, pt) | SlideDirections(us, pt)) >> dir) & 1) != 0;
-  }
-
-  if (((SlideDirections(us, pt) >> dir) & 1) == 0) return false;
-
-  const SquareList& line = Ray(from, dir);
-  for (int i = 0; i < line.size; ++i) {
-    const Square sq = line.squares[i];
-    if (sq == to) return true;
-    if (pos.PieceOn(sq) != kNoPiece) return false;
-  }
-  return false;
+  return bb::PieceAttacks(us, pt, from, pos.Occupied()).Test(to);
 }
 
 void GeneratePseudoLegal(const Position& pos, MoveList& out) {
   const Color us = pos.SideToMove();
-  for (Square from = 0; from < kSquareNb; ++from) {
-    const Piece p = pos.PieceOn(from);
-    if (p == kNoPiece || ColorOf(p) != us) continue;
-    GeneratePieceMoves(pos, us, from, out);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+
+  Bitboard movers = own;
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    Bitboard dst = AndNot(bb::PieceAttacks(us, pt, from, occ), own);
+    while (dst.Any()) AddBoardMove(us, pt, from, dst.PopLsb(), out);
   }
-  GenerateDrops(pos, us, out);
+  GenerateDropsOn(pos, us, ~occ, out);
 }
 
 void GeneratePseudoLegalCaptures(const Position& pos, MoveList& out) {
   const Color us = pos.SideToMove();
-  for (Square from = 0; from < kSquareNb; ++from) {
-    const Piece p = pos.PieceOn(from);
-    if (p == kNoPiece || ColorOf(p) != us) continue;
-    GeneratePieceCaptures(pos, us, from, out);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard enemy = pos.Pieces(Opponent(us));
+  const Bitboard empty = ~occ;
+  const Bitboard promo_zone = bb::PromoZone(us);
+
+  Bitboard movers = pos.Pieces(us);
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    const Bitboard att = bb::PieceAttacks(us, pt, from, occ);
+
+    Bitboard caps = att & enemy;
+    while (caps.Any()) AddCaptureOrPromotion(us, pt, from, caps.PopLsb(), true, out);
+
+    if (CanPromoteType(pt)) {
+      Bitboard promos = att & empty;
+      if (!InPromotionZone(us, from)) promos &= promo_zone;
+      while (promos.Any()) out.Add(Move::Normal(from, promos.PopLsb(), true));
+    }
   }
 }
 
 void GeneratePseudoLegalQuiets(const Position& pos, MoveList& out) {
   const Color us = pos.SideToMove();
-  for (Square from = 0; from < kSquareNb; ++from) {
-    const Piece p = pos.PieceOn(from);
-    if (p == kNoPiece || ColorOf(p) != us) continue;
-    GeneratePieceQuiets(pos, us, from, out);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard empty = ~occ;
+
+  Bitboard movers = pos.Pieces(us);
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    Bitboard dst = bb::PieceAttacks(us, pt, from, occ) & empty;
+    while (dst.Any()) {
+      const Square to = dst.PopLsb();
+      if (CanStayUnpromoted(us, pt, to)) out.Add(Move::Normal(from, to, false));
+    }
   }
-  GenerateDrops(pos, us, out);
+  GenerateDropsOn(pos, us, empty, out);
 }
 
 void GenerateLegal(Position& pos, MoveList& out) {
-  MoveList pseudo;
-  GeneratePseudoLegal(pos, pseudo);
-
-  const Color us = pos.SideToMove();
-  if (!pos.InCheck()) {
-    const PinInfo pins = ComputePins(pos, us);
-    for (const Move m : pseudo) {
-      if (IsMoveLegalNotInCheck(pos, m, pins)) out.Add(m);
-    }
+  if (pos.InCheck()) {
+    GenerateLegalEvasions(pos, out);
     return;
   }
 
-  for (const Move m : pseudo) {
-    if (CheckMoveLegalityFull(pos, m, us)) out.Add(m);
+  const Color us = pos.SideToMove();
+  const PinInfo pins = ComputePins(pos, us);
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+
+  Bitboard movers = own;
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    Bitboard dst = AndNot(bb::PieceAttacks(us, pt, from, occ), own);
+    if (from == pins.own_king) {
+      const Color them = Opponent(us);
+      const Bitboard occ_no_king = occ ^ bb::SquareBb(from);
+      while (dst.Any()) {
+        const Square to = dst.PopLsb();
+        if (pos.AttackersTo(to, them, occ_no_king).Empty()) {
+          out.Add(Move::Normal(from, to, false));
+        }
+      }
+    } else if (pins.pin_dir[from] >= 0) {
+      const int8_t pin = pins.pin_dir[from];
+      const int8_t opp = static_cast<int8_t>(Opposite(static_cast<Direction>(pin)));
+      while (dst.Any()) {
+        const Square to = dst.PopLsb();
+        const int8_t d = DirectionBetween(from, to);
+        if (d == pin || d == opp) AddBoardMove(us, pt, from, to, out);
+      }
+    } else {
+      while (dst.Any()) AddBoardMove(us, pt, from, dst.PopLsb(), out);
+    }
+  }
+
+  const Bitboard empty = ~occ;
+  if (empty.Any()) {
+    const bool have_pawn = pos.HandCount(us, kPawn) > 0;
+    const Bitboard pawn_files = have_pawn ? PawnFilesMask(pos, us) : Bitboard{};
+
+    for (const PieceType pt : kHandTypes) {
+      if (pos.HandCount(us, pt) == 0) continue;
+      Bitboard dst = empty & bb::DropMask(us, pt);
+      if (pt == kPawn) dst = AndNot(dst, pawn_files);
+      while (dst.Any()) {
+        const Square to = dst.PopLsb();
+        const Move m = Move::Drop(pt, to);
+        if (pt == kPawn && to == pins.pawn_check_sq) {
+          pos.DoMove(m);
+          const bool legal = !IsCheckmate(pos);
+          pos.UndoMove();
+          if (!legal) continue;
+        }
+        out.Add(m);
+      }
+    }
   }
 }
 
@@ -435,37 +403,59 @@ bool IsCheckmate(Position& pos) {
   if (!pos.InCheck()) return false;
 
   const Color us = pos.SideToMove();
-  // Try king evasions first: when the king can step out of check we return
-  // immediately without generating moves for any other piece or drops.
+  const Color them = Opponent(us);
   const Square ksq = pos.KingSquare(us);
-  if (ksq != kSquareNone) {
-    MoveList king_moves;
-    GeneratePieceMoves(pos, us, ksq, king_moves);
-    for (const Move m : king_moves) {
-      pos.DoMove(m);
-      const bool legal = !pos.IsKingAttacked(us);
-      pos.UndoMove();
-      if (legal) return false;
+  const Bitboard occ = pos.Occupied();
+  const Bitboard own = pos.Pieces(us);
+  const Bitboard checkers = pos.AttackersTo(ksq, them, occ);
+
+  // 1. King escape?
+  const Bitboard occ_no_king = occ ^ bb::SquareBb(ksq);
+  Bitboard king_dst = AndNot(bb::StepAttack(us, kKing, ksq), own);
+  while (king_dst.Any()) {
+    if (pos.AttackersTo(king_dst.PopLsb(), them, occ_no_king).Empty()) return false;
+  }
+
+  // 2. Double check with no king escape -> mate.
+  if (checkers.MoreThanOne()) return true;
+
+  // 3. Single check: any unpinned non-king capture of checker or interposition?
+  const Square checker_sq = checkers.Lsb();
+  const Bitboard between = bb::Between(ksq, checker_sq);
+  const Bitboard target = between | bb::SquareBb(checker_sq);
+  const Bitboard pinned = PinnedBitboard(pos, us, ksq);
+
+  Bitboard movers = AndNot(own, bb::SquareBb(ksq) | pinned);
+  while (movers.Any()) {
+    const Square from = movers.PopLsb();
+    const PieceType pt = TypeOf(pos.PieceOn(from));
+    if ((bb::PieceAttacks(us, pt, from, occ) & target).Any()) return false;
+  }
+
+  if (between.Any()) {
+    const Square enemy_king = pos.KingSquare(them);
+    const Square pawn_check_sq =
+        enemy_king == kSquareNone ? kSquareNone : Neighbor(enemy_king, us == kBlack ? kSouth : kNorth);
+    const bool have_pawn = pos.HandCount(us, kPawn) > 0;
+    const Bitboard pawn_files = have_pawn ? PawnFilesMask(pos, us) : Bitboard{};
+
+    for (const PieceType pt : kHandTypes) {
+      if (pos.HandCount(us, pt) == 0) continue;
+      Bitboard dst = between & bb::DropMask(us, pt);
+      if (pt == kPawn) dst = AndNot(dst, pawn_files);
+      while (dst.Any()) {
+        const Square to = dst.PopLsb();
+        if (pt == kPawn && to == pawn_check_sq) {
+          pos.DoMove(Move::Drop(pt, to));
+          const bool legal = !IsCheckmate(pos);
+          pos.UndoMove();
+          if (!legal) continue;
+        }
+        return false;
+      }
     }
   }
 
-  MoveList pseudo;
-  for (Square from = 0; from < kSquareNb; ++from) {
-    if (from == ksq) continue;
-    const Piece p = pos.PieceOn(from);
-    if (p == kNoPiece || ColorOf(p) != us) continue;
-    pseudo.Clear();
-    GeneratePieceMoves(pos, us, from, pseudo);
-    for (const Move m : pseudo) {
-      if (CheckMoveLegalityFull(pos, m, us)) return false;
-    }
-  }
-
-  pseudo.Clear();
-  GenerateDrops(pos, us, pseudo);
-  for (const Move m : pseudo) {
-    if (CheckMoveLegalityFull(pos, m, us)) return false;
-  }
   return true;
 }
 

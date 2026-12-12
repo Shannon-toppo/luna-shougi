@@ -1,6 +1,7 @@
 #include "datagen/datagen.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -36,12 +37,10 @@ Move PickRandomMove(const MoveList& moves, std::mt19937_64& rng) {
 Game PlayGame(const Config& config, Search& search, uint64_t seed) {
   std::mt19937_64 rng(seed);
   match::Arbiter arbiter(Position(), config.max_ply);
-  Position pos;
 
   for (int i = 0; i < config.opening_plies && !arbiter.Over(); ++i) {
     const Move m = PickRandomMove(arbiter.LegalMoves(), rng);
     arbiter.Play(m);
-    pos.DoMove(m);
   }
 
   SearchLimits limits;
@@ -53,17 +52,20 @@ Game PlayGame(const Config& config, Search& search, uint64_t seed) {
   limits.nodes = config.nodes;
 
   Game game;
+  game.samples.reserve(static_cast<size_t>(config.max_ply));
+  if (!config.sfen_path.empty()) game.sfens.reserve(static_cast<size_t>(config.max_ply));
   search.NewGame();
 
   while (!arbiter.Over()) {
-    const SearchResult result = search.Think(pos, limits);
+    const Position& pos = arbiter.Pos();
+    const SearchResult result = search.Think(pos, limits, arbiter.LegalMoves()[0]);
     if (result.best.IsNone()) break;
 
     // The score comes back from the side to move; everything stored is from
     // black, so that the trainer never has to think about whose turn it was.
     const int black_score = pos.SideToMove() == kBlack ? result.score : -result.score;
 
-    const bool usable = !pos.InCheck() && !IsMateScore(result.score) &&
+    const bool usable = !arbiter.InCheck() && !IsMateScore(result.score) &&
                         (black_score < config.score_limit && black_score > -config.score_limit);
     Sample sample;
     if (usable && MakeSample(pos, black_score, sample)) {
@@ -73,7 +75,6 @@ Game PlayGame(const Config& config, Search& search, uint64_t seed) {
 
     if (!arbiter.IsLegal(result.best)) break;
     arbiter.Play(result.best);
-    pos.DoMove(result.best);
   }
 
   game.outcome = arbiter.Status().outcome;
@@ -148,36 +149,47 @@ Report RunLabels(const Config& config, const Logger& log) {
     limits.depth = config.depth;
     limits.nodes = config.nodes;
 
+    auto last_stop_check = std::chrono::steady_clock::now();
+    constexpr size_t kBatchSize = 16;
+
     while (true) {
       if (StopRequested()) break;
       if (!config.stop_file.empty()) {
-        std::error_code ec;
-        if (std::filesystem::exists(config.stop_file, ec)) {
-          RequestStop();
-          break;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_stop_check >= std::chrono::milliseconds(500)) {
+          last_stop_check = now;
+          std::error_code ec;
+          if (std::filesystem::exists(config.stop_file, ec)) {
+            RequestStop();
+            break;
+          }
         }
       }
-      const size_t index = next.fetch_add(1);
-      if (index >= lines.size()) break;
+      const size_t begin = next.fetch_add(kBatchSize, std::memory_order_relaxed);
+      if (begin >= lines.size()) break;
+      const size_t end = std::min(begin + kBatchSize, lines.size());
 
       Position pos;
-      if (!pos.SetSfen(lines[index])) continue;
+      for (size_t index = begin; index < end; ++index) {
+        if (StopRequested()) break;
+        if (!pos.SetSfen(lines[index])) continue;
 
-      // Every position is searched on its own, so the table must not carry
-      // anything over from the last one: these are unrelated positions, not a
-      // game, and a stale entry would make the score depend on what happened
-      // to be labelled before it.
-      search.NewGame();
-      const SearchResult result = search.Think(pos, limits);
+        // Every position is searched on its own, so the table must not carry
+        // anything over from the last one: these are unrelated positions, not a
+        // game, and a stale entry would make the score depend on what happened
+        // to be labelled before it.
+        search.NewPosition();
+        const SearchResult result = search.Think(pos, limits);
 
-      const int black_score = pos.SideToMove() == kBlack ? result.score : -result.score;
-      if (!MakeSample(pos, black_score, samples[index])) continue;
-      done[index] = 1;
+        const int black_score = pos.SideToMove() == kBlack ? result.score : -result.score;
+        if (!MakeSample(pos, black_score, samples[index])) continue;
+        done[index] = 1;
 
-      const int64_t count = finished.fetch_add(1) + 1;
-      if (log && count % 500 == 0) {
-        std::lock_guard<std::mutex> lock(log_mutex);
-        log(std::to_string(count) + "/" + std::to_string(lines.size()) + " labelled");
+        const int64_t count = finished.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (log && count % 500 == 0) {
+          std::lock_guard<std::mutex> lock(log_mutex);
+          log(std::to_string(count) + "/" + std::to_string(lines.size()) + " labelled");
+        }
       }
     }
   };

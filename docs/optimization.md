@@ -90,10 +90,11 @@
 - 非王手時のピン駒判定による合法性チェック省略 ＋ 段階的指し手生成（MovePicker）＋ `IsCheckmate`/`IsLegal` 早期終了
 - TT プリフェッチ ＋ 4-way クラスタ化 ＋ 静止探索 TT 対応 ＋ Aspiration Windows
 
-### フェーズ 3（今後の大規模改善候補）
-- 128-bit ビットボード化（盤面・指し手生成・利き・SEE 全般の刷新）
-- NNUE Finny Table（玉バケットキャッシュ）
-- 学習ローダーの GPU 側特徴展開＋バックグラウンドプリフェッチ化
+### フェーズ 3（大規模改善：データ生成高速化 Stage 1〜4 で実装済み）
+- 128-bit ビットボード化（盤面・指し手生成・直接王手回避・利き・SEE 全般の刷新） -> Stage 4 で実装
+- NNUE Finny Table（玉バケットキャッシュ）＋ AVX-512 VNNI カーネル -> Stage 2 で実装
+- Move Ordering 強化（History Gravity・Countermove・improving・IIR） -> Stage 3 で実装
+- 学習ローダーの GPU 側特徴展開＋バックグラウンドプリフェッチ化（今後の候補）
 
 ---
 
@@ -126,9 +127,84 @@
   - 深い探索でのノード削減効果が顕著で、NNUE `bench 10` (1T) のノード数が 4.67M -> 3.07M (-34.3%)、所要時間が 4,154 ms -> **1,307 ms (3.18x)** に到達。
   - 4スレッド NNUE `bench 9` も常駐スレッドプールと TT クラスタ化により **7.72M nps / 529 ms (3.43x)** まで伸びた。
 
-### 3.3 検証結果
+### 3.3 検証結果（フェーズ 1〜2 時点）
 
 - C++ ユニットテスト (`ctest`): **176/176 合格**（2,500万ノード以上の Perft、全 65,536 通りの 16-bit `Move::FromRaw` に対する `IsLegal`/`IsPseudoLegal` 網羅検証、`SeeGe` 一致検証、NNUE AVX2 vs reference 一致検証、4-way TT 置換・HashFull 検証を含む）
 - `python -m training.verify`: scale generation 0 / 1 および学習エクスポートモデルすべて 300/300 局面完全一致
+- `python tools/check_source_chars.py`: エラーなし
+
+---
+
+## 4. データ生成高速化フェーズ（Stage 1〜4）
+
+HomeLab データ生成クラスタ（`main` Windows PC: Ryzen 7 7800X3D 8C16T / 96MB L3 / AVX-512 VNNI、Proxmox LXC ノード群: Haswell/Coffee Lake 4C4T / 6MB L3 / AVX2+BMI2）での自己対局および `--label` 処理のスループット最大化を目標に、4 段階で追加最適化を実装した。
+
+### 4.1 各 Stage の実装内容
+
+1. **Stage 1: `datagen` / `datagen_cluster.py` / `SetSfen`・`ToSfen` 最適化** (`86dcb70`)
+   - `src/core/position.cpp`: `SetSfen` を `std::string_view` のゼロアロケーション走査に、`ToSfen` を固定スタックバッファ書き込みに変更。
+   - `src/match/arbiter.hpp`, `src/datagen/datagen.cpp`, `src/datagen/sample.cpp`: `PlayGame` 内の重複 `Position` 保持と毎手ルートでの冗長な全合法手生成を削除。`RunLabels` のジョブ取得をバッチ化（`kBatchSize = 16`）し、`stop_file` の `std::filesystem::exists` 確認を 500ms 間隔にスロットリング。
+   - `src/search/search.hpp`, `src/search/search.cpp`: 自己対局のゲーム単位決定論を維持する `NewGame()`（物理 `tt_.Clear()`）と、`--label` 向けの O(1) 論理クリア `NewPosition()`（`tt_.Reset()`）を分離。
+   - `tools/datagen_cluster.py`: 完了チャンクの NFS/SMB 書き込みをバックグラウンドスレッド化し、アップロード完了を待たずに次チャンクを即座に取得できるよう非同期化。
+
+2. **Stage 2: AVX-512 VNNI カーネル・融合 L1 パイプライン・Finny Table** (`02140d2`)
+   - `CMakeLists.txt`: `LUNA_ENABLE_AVX512_VNNI` オプション（デフォルト `OFF`）を追加。GCC/Clang では `-mavx512f -mavx512bw -mavx512vl -mavx512vnni -mbmi -mbmi2 -mpopcnt`、MSVC では `/arch:AVX512` を付与。
+   - `src/nnue/simd.hpp`, `src/nnue/network.cpp`: `_mm512_dpbusd_epi32` / `_mm256_dpbusd_epi32` による AVX-512 VNNI 推論カーネル、512-bit アキュムレータ更新・`RefreshRows`、および `ClippedReluWithNnz` + 2-way アンロール融合 `AffineSparse32Relu`（AVX-512 VNNI / AVX2 / NEON / scalar 全対応）を実装。
+   - `src/nnue/evaluate.hpp`, `src/nnue/evaluate.cpp`: `EvalState` 内にヒープ確保の Finny Table（玉マス・視点別キャッシュ）を導入し、玉移動時の再構築も差分更新化。
+
+3. **Stage 3: Move Ordering 強化と探索効率化** (`4f6e40e`)
+   - `src/search/search.cpp`:
+     - **History Gravity**: カットオフ手の正のボーナスに加え、失敗した探索済み静かな手への負のペナルティを適用。履歴テーブルを `int16_t` 圧縮し、`history_dirty_` フラグで未使用時のゼロ初期化を省略。
+     - **Countermove Heuristic**: キラー手の直後・静かな手生成前に直前相手手に対するカウンター手を優先試行（`kStageCounter`）。
+     - **`improving` フラグ**: 2 ply 前より静的評価が改善しているかを判定し、RFP・LMP・LMR を適応調整。
+     - **IIR (Internal Iterative Reductions)**: `ply > 0 && depth >= 4 && tt_move.IsNone() && !in_check` で深さを 1 減らしてノードを削減。
+
+4. **Stage 4: 128-bit ビットボード全面刷新** (`da5b6ec`)
+   - `src/core/bitboard.hpp`, `src/core/bitboard.cpp`: 81 マスを段境界で `lo`（1〜7段 63-bit）と `hi`（8〜9段 18-bit）に分割した `Bitboard` を導入。横利き（2.3KB L1 テーブル）、縦利き（キャリーなし Magic 乗算）、香車利き、斜め利き（x86 BMI2 では `_pext_u64`、ARM64/MSVC/非 BMI2 環境では Magic 乗算に自動フォールバック）を構築。
+   - `src/core/position.hpp`, `src/core/position.cpp`: `by_color_` / `by_type_` ビットボードを `DoMove`/`UndoMove` で差分維持し、`AttackersTo()` / `IsSquareAttacked()` をビットボード 1 式に置換。
+   - `src/core/movegen.cpp`: `GeneratePseudoLegal*` / `GenerateLegal` / `ComputePins` / `IsMoveLegalNotInCheck` / `IsCheckmate` をビットボード化。王手時の `GenerateLegalEvasions` は `DoMove`/`UndoMove` を一切使わず直接合法回避手のみを生成（打ち歩詰めのレアケースのみ検証）。
+   - `src/search/see.cpp`: ビットボードによる全利き取得＋スライダー X-ray 解放＋駒価値昇順（馬 945 < 飛 990）で `See()` を刷新。
+
+### 4.2 Stage 1〜4 ベンチマーク推移
+
+計測環境: Ryzen 7 7800X3D (8C16T, 96MB L3, AVX-512 VNNI) / Windows / GCC 16.1.0 + Ninja (`Release`)。
+比較対象として、最適化前（PR #17 以前）の MSVC ビルド＋デフォルト `--hash 32` も併記する。
+
+#### エンジン探索ベンチマーク（`luna-shougi`）
+
+| 指標 | Baseline (PR #17 前, AVX2) | フェーズ 2 後 (Stage 0, AVX2) | Stage 2 (AVX-512 VNNI) | Stage 3 (AVX-512 VNNI) | Stage 4 (AVX2) | Stage 4 (AVX-512 VNNI) | 累計改善（Baseline 比） |
+|---|---|---|---|---|---|---|---|
+| 手書き評価 `bench 10` (1T) | 3.93M / 2,553 ms (1.54M nps) | 2.67M / 816 ms (3.28M nps) | - | 1.61M / 538 ms (2.98M nps) | 1.73M / 386 ms (4.47M nps) | **1.73M / 374 ms (4.61M nps)** | 時間 **6.83x** / NPS **2.99x** |
+| NNUE `gen10-g1` `bench 10` (1T) | 4.67M / 4,154 ms (1.13M nps) | 3.07M / 1,307 ms (2.35M nps) | 3.07M / 1,391 ms (2.21M nps) | 2.43M / 1,263 ms (1.93M nps) | 1.78M / 671 ms (2.66M nps) | **1.78M / 626 ms (2.85M nps)** | 時間 **6.64x** / NPS **2.53x** |
+| NNUE `gen10-g1` `bench 9` (1T) | 1.69M / 1,505 ms (1.12M nps) | 2.08M / 952 ms (2.19M nps) | - | - | - | **1.25M / 497 ms (2.51M nps)** | 時間 **3.03x** / NPS **2.24x** |
+| NNUE `gen10-g1` `bench 9` (4T) | 5.80M / 1,816 ms (3.19M nps) | 4.08M / 529 ms (7.72M nps) | - | - | - | **2.11M / 232 ms (9.10M nps)** | 時間 **7.83x** / NPS **2.85x** |
+
+#### データ生成スループット（`luna-datagen`, 16T, `gen10-s3125-g1.nnue`, `depth 6`, `--nodes 2000000`）
+
+| ワークロード | 変更前 (MSVC, `--hash 32`) | Stage 0 (GCC AVX2, `--hash 1`) | Stage 1 (GCC AVX2, `--hash 1`) | Stage 2 (AVX-512 VNNI, `--hash 1`) | Stage 3 (AVX-512 VNNI, `--hash 1`) | Stage 4 (GCC AVX2, `--hash 1`) | Stage 4 (AVX-512 VNNI, `--hash 1`) |
+|---|---|---|---|---|---|---|---|
+| `--label` 1,000局面 (`tree-gen2.sfen`) | 31,695 ms (**31.5 pos/s**) | 5,112 ms (195.6 pos/s) | 5,654 ms (176.9 pos/s) | 5,281 ms (189.3 pos/s) | 5,313 ms (188.2 pos/s) | 3,181 ms (**314.4 pos/s**) | **3,043 ms (328.6 pos/s, 10.42x)** |
+| 自己対局 32局 (`--seed 100000`, `--score-limit 16000`) | - | - | 12,739 ms (5,424 pos / 425.8 pos/s) | 11,601 ms (5,424 pos / 467.5 pos/s) | 14,663 ms (4,928 pos / 336.1 pos/s) | 4,804 ms (4,622 pos / **962.1 pos/s**) | **4,465 ms (4,622 pos / 1,035.2 pos/s)** |
+
+- **Stage 4（ビットボード）の効果が極めて大きい**:
+  - 将棋の深さ 6 自己対局・ラベリングでは終盤の王手回避・静止探索の SEE・利き判定の比重が非常に高く、ビットボード化＋直接王手回避生成により `--label` は Stage 3 比 **1.75x**（旧 MSVC 比 **10.42x**）、自己対局は Stage 1 比 **2.43x（pos/s）・2.85x（局/秒）** で **1,035 pos/s** に到達した。
+- **AVX-512 VNNI の効果**:
+  - 同一ビットボード実装で比較して、AVX2 比で `bench 10` **+7.2%**、`--label` 16T **+4.5%**、自己対局 16T **+7.6%** の上乗せを確認。かつ AVX2 と AVX-512 VNNI の評価・自己対局結果（4,622 局面 / 20勝10敗2分）は **100% ビット完全一致**。
+
+### 4.3 HomeLab データ生成クラスタでの推奨運用設定
+
+1. **スレッドあたりハッシュサイズを `--hash 1`（最大 `2`）に設定**
+   - `depth 6` 探索では各スレッドの実効使用 TT 量は 1MB 未満であり、デフォルトの `--hash 32` では L3 キャッシュ（Proxmox LXC ノードは 6MB、7800X3D でも 16T で 512MB > 96MB）を溢れて帯域律速になる。`--hash 1` 指定のみで 7800X3D 8T 実測 **+16%**、6MB L3 の LXC ノードではさらに大きな改善が見込める。
+2. **Windows `main` PC は GCC + AVX-512 VNNI でビルド**
+   - `manifest.json` は `bin/windows/luna-datagen.exe` と `bin/linux/luna-datagen` を独立に管理しているため、`main` PC 向けバイナリのみ `-DLUNA_ENABLE_AVX512_VNNI=ON` を有効化して GCC（w64devkit 等）でビルドするのが最も高速（MSVC 比で約 1.65x + AVX-512 VNNI でさらに約 +7%）。
+3. **Proxmox LXC（Linux）ノードはデフォルト GCC ビルド（AVX2 + BMI2）を使用**
+   - Haswell（`i5-4460S`）/ Coffee Lake（`i3-8100`/`8100T`）は全機 AVX2 + BMI1 + BMI2 + POPCNT 対応のため、デフォルトの Release ビルドで `_pext_u64` ビットボード＋AVX2 Sparse NNUE がそのまま動作する。
+
+### 4.4 最終検証結果（Stage 4 完了時点）
+
+- C++ ユニットテスト (`ctest`): **177/177 合格**（AVX2 / AVX-512 VNNI 両ビルド。Perft、王手・両王手局面を含む全 65,536 通り `Move::FromRaw` 網羅検証、ランダム盤面でのビットボード利き vs レイ走査一致検証、NNUE 融合カーネル＆Finny Table 検証、SEE 検証を含む）
+- 非 BMI2 ビルド確認 (`-mno-bmi2`): 警告ゼロでコンパイル通過（ARM64 macOS / MSVC 向け Magic パス確認）
+- `python -m training.verify`: scale generation 0 / 1 とも **300/300 局面完全一致**
+- 自己対局決定論: AVX2 / AVX-512 VNNI 両ビルドで 32 局・4,622 局面・20-10-2 が完全一致
 - `python tools/check_source_chars.py`: エラーなし
 

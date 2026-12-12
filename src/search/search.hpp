@@ -92,8 +92,18 @@ class Search {
   // Drops everything carried over from the previous game.
   void NewGame();
 
+  // Lightweight reset for independent single-position searches (such as
+  // datagen --label): uses O(1) logical TT invalidation so the table is not
+  // zeroed on every position.
+  void NewPosition();
+
   // Searches `pos`, which is only read: each thread works on its own copy.
   SearchResult Think(Position& pos, const SearchLimits& limits);
+
+  // Same as Think(pos, limits) when the caller has already verified the
+  // position is not mated and supplies a legal fallback move (avoids a
+  // redundant root GenerateLegal call during self-play datagen).
+  SearchResult Think(const Position& pos, const SearchLimits& limits, Move fallback);
 
   // Asks a running search to finish early. Safe to call from any thread. The
   // move that comes back is whatever the search had settled on, which is

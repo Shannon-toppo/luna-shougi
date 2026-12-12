@@ -34,6 +34,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from array import array
 from pathlib import Path
@@ -352,6 +353,19 @@ class Worker:
         self.binary = None
         self.eval_path = None
         self.index = None
+        self._publish_thread = None
+        self._publish_failed = False
+
+    def _wait_publish(self) -> None:
+        if self._publish_thread is None:
+            return
+        self._publish_thread.join()
+        self._publish_thread = None
+        if self._publish_failed:
+            self.failures += 1
+            self._publish_failed = False
+        else:
+            self.failures = 0
 
     # Set-up: refuse to run with anything that differs from the manifest.
 
@@ -453,6 +467,7 @@ class Worker:
                     was_paused = False
                     taken = self.claim_next()
                     if taken is None:
+                        self._wait_publish()
                         if all(is_finished(self.root, n) for n in range(self.manifest["chunks"])):
                             log("every chunk is done")
                             return 0
@@ -469,6 +484,8 @@ class Worker:
         except Interrupted:
             log("interrupted")
             return 130
+        finally:
+            self._wait_publish()
 
     def claim_next(self):
         try:
@@ -558,24 +575,40 @@ class Worker:
             problem, info = self.check_output(number, work, seconds)
 
         if problem is None:
-            files = {"chunk.bin": work / "chunk.bin", "chunk.sfen": work / "chunk.sfen",
-                     "chunk.json": work / "chunk.json"}
+            # Wait for any previous background upload before starting the next
+            # one, then hand this chunk's directory off to a background thread
+            # so the CPU can immediately claim and start the next chunk while
+            # NFS/SMB copies finish.
+            self._wait_publish()
             write_json_atomic(work / "chunk.json", info)
-            try:
-                if publish(self.root, number, token, files):
-                    log(f"chunk {name}: published, {info['positions']} positions in {seconds:.0f}s")
-                else:
-                    log(f"chunk {name}: taken over by another worker; output thrown away")
-                self.failures = 0
-            except OSError as error:
-                log(f"chunk {name}: could not publish ({error}); output thrown away")
-                self.give_back(number, token)
+            pub_dir = self.local / f"publish-{name}-{token[:6]}"
+            shutil.rmtree(pub_dir, ignore_errors=True)
+            os.replace(work, pub_dir)
+            files = {"chunk.bin": pub_dir / "chunk.bin", "chunk.sfen": pub_dir / "chunk.sfen",
+                     "chunk.json": pub_dir / "chunk.json"}
+            self._publish_failed = False
+
+            def _do_publish():
+                try:
+                    if publish(self.root, number, token, files):
+                        log(f"chunk {name}: published, {info['positions']} positions in {seconds:.0f}s")
+                    else:
+                        log(f"chunk {name}: taken over by another worker; output thrown away")
+                except OSError as error:
+                    log(f"chunk {name}: could not publish ({error}); output thrown away")
+                    self._publish_failed = True
+                    self.give_back(number, token)
+                finally:
+                    shutil.rmtree(pub_dir, ignore_errors=True)
+
+            self._publish_thread = threading.Thread(target=_do_publish, daemon=False)
+            self._publish_thread.start()
         else:
             log(f"chunk {name}: {problem}; output thrown away")
             if problem != "stopped":
                 self.failures += 1
             self.give_back(number, token)
-        shutil.rmtree(work, ignore_errors=True)
+            shutil.rmtree(work, ignore_errors=True)
         if self.signalled:
             raise Interrupted
 

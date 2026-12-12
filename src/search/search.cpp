@@ -24,9 +24,9 @@ constexpr int kTtMoveScore = 1 << 24;
 constexpr int kTacticalBase = 1 << 20;
 constexpr int kKillerScore[2] = {kTacticalBase - 1, kTacticalBase - 2};
 
-// History has to stay below the killers so it can only reorder quiet moves
-// among themselves.
-constexpr int kMaxHistory = kTacticalBase - 3;
+// History scores are bounded with Stockfish-style gravity so positive bonuses
+// and negative penalties stay balanced well below the killer/tactical bands.
+constexpr int kMaxHistory = 16384;
 
 // Time is only read every so many nodes; the clock call is not free.
 constexpr int64_t kTimeCheckMask = 1023;
@@ -137,8 +137,19 @@ class Search::Worker {
   }
 
   void NewGame() {
-    std::fill(history_.begin(), history_.end(), 0);
-    for (Node& node : stack_) node.killers.fill(Move::None());
+    if (history_dirty_) {
+      std::fill(history_.begin(), history_.end(), int16_t{0});
+      for (auto& c : countermoves_) {
+        for (auto& pt : c) pt.fill(Move::None());
+      }
+      history_dirty_ = false;
+    }
+    for (Node& node : stack_) {
+      node.killers.fill(Move::None());
+      node.static_eval = eval::kInfinite;
+      node.moved_pt = kNoPieceType;
+      node.moved_to = kSquareNone;
+    }
   }
 
   // Sets up for one search of `root`, which is copied.
@@ -154,8 +165,15 @@ class Search::Worker {
 
     // Killers belong to a position, which the opponent's reply has changed.
     // History is about which moves tend to work and only needs to fade.
-    for (Node& node : stack_) node.killers.fill(Move::None());
-    for (int& entry : history_) entry /= 2;
+    for (Node& node : stack_) {
+      node.killers.fill(Move::None());
+      node.static_eval = eval::kInfinite;
+      node.moved_pt = kNoPieceType;
+      node.moved_to = kSquareNone;
+    }
+    if (history_dirty_) {
+      for (int16_t& entry : history_) entry = static_cast<int16_t>(entry / 2);
+    }
   }
 
   // Iterative deepening, up to and including `max_depth`.
@@ -171,6 +189,9 @@ class Search::Worker {
     MoveList moves;
     std::array<int, kMaxMoves> scores{};
     std::array<Move, 2> killers{};
+    int static_eval = eval::kInfinite;
+    PieceType moved_pt = kNoPieceType;
+    Square moved_to = kSquareNone;
   };
 
   // Drops use kSquareNb + piece type as their origin index.
@@ -184,8 +205,11 @@ class Search::Worker {
   void ScoreQuiets(int ply, Color us);
   Move PickMove(int ply, int index);
   void UpdateKillers(int ply, Move m);
-  void UpdateHistory(Color us, Move m, int depth);
-  int& HistoryOf(Color us, Move m);
+  void ApplyHistory(Color us, Move m, int bonus);
+  void UpdateCountermove(Color us, int ply, Move m);
+  Move CountermoveFor(Color us, int ply) const;
+  int16_t& HistoryOf(Color us, Move m);
+  int HistoryScore(Color us, Move m) const;
   void UpdatePv(int ply, Move m);
 
   int Evaluate(eval::dump::Site site, int ply) {
@@ -211,7 +235,9 @@ class Search::Worker {
   nnue::EvalState eval_state_;
 
   std::vector<Node> stack_;
-  std::vector<int> history_;
+  std::vector<int16_t> history_;
+  bool history_dirty_ = false;
+  std::array<std::array<std::array<Move, kSquareNb>, kPieceTypeNb>, kColorNb> countermoves_{};
   // Triangular PV table. One extra ply so that a node at the deepest ply can
   // still read its (always empty) child entry.
   std::array<std::array<Move, kMaxPly>, kMaxPly + 1> pv_{};
@@ -226,7 +252,12 @@ class Search::Worker {
   SearchResult result_;
 };
 
-int& Search::Worker::HistoryOf(Color us, Move m) {
+int16_t& Search::Worker::HistoryOf(Color us, Move m) {
+  const int origin = m.IsDrop() ? kSquareNb + m.DroppedType() : m.From();
+  return history_[(static_cast<size_t>(us) * kHistoryOriginNb + origin) * kSquareNb + m.To()];
+}
+
+int Search::Worker::HistoryScore(Color us, Move m) const {
   const int origin = m.IsDrop() ? kSquareNb + m.DroppedType() : m.From();
   return history_[(static_cast<size_t>(us) * kHistoryOriginNb + origin) * kSquareNb + m.To()];
 }
@@ -238,9 +269,29 @@ void Search::Worker::UpdateKillers(int ply, Move m) {
   killers[0] = m;
 }
 
-void Search::Worker::UpdateHistory(Color us, Move m, int depth) {
-  int& entry = HistoryOf(us, m);
-  entry = std::min(entry + depth * depth, kMaxHistory);
+void Search::Worker::ApplyHistory(Color us, Move m, int bonus) {
+  history_dirty_ = true;
+  int16_t& entry = HistoryOf(us, m);
+  const int clamped = std::clamp(bonus, -kMaxHistory, kMaxHistory);
+  entry = static_cast<int16_t>(entry + clamped - (entry * std::abs(clamped)) / kMaxHistory);
+}
+
+void Search::Worker::UpdateCountermove(Color us, int ply, Move m) {
+  if (ply <= 0) return;
+  const Node& prev = stack_[ply - 1];
+  if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
+    history_dirty_ = true;
+    countermoves_[us][prev.moved_pt][prev.moved_to] = m;
+  }
+}
+
+Move Search::Worker::CountermoveFor(Color us, int ply) const {
+  if (ply <= 0) return Move::None();
+  const Node& prev = stack_[ply - 1];
+  if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
+    return countermoves_[us][prev.moved_pt][prev.moved_to];
+  }
+  return Move::None();
 }
 
 void Search::Worker::ScoreMoves(int ply, Move tt_move) {
@@ -492,26 +543,38 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     }
   }
 
+  // Internal Iterative Reductions: when a deep node has no TT move to anchor
+  // move ordering, reduce by one ply so we populate the table cheaply first.
+  if (ply > 0 && depth >= 4 && tt_move.IsNone() && !in_check) --depth;
+
   // Pruning that replaces a search with a guess about the static evaluation
   // only belongs where a guess is enough: outside the principal variation,
   // outside check, and outside a window that is already about a mate, where
   // material margins say nothing.
+  Node& node = stack_[ply];
   const bool prune_ok = !pv_node && !in_check && !IsMateScore(beta) && !IsMateScore(alpha);
   int static_eval = 0;
+  bool improving = false;
+  node.static_eval = eval::kInfinite;
 
   if (prune_ok) {
     static_eval = Evaluate(eval::dump::Site::kPrune, ply);
+    node.static_eval = static_eval;
+    improving = ply >= 2 && stack_[ply - 2].static_eval != eval::kInfinite &&
+                static_eval > stack_[ply - 2].static_eval;
 
     // Reverse futility. Being this far above beta with this little depth left
     // means the opponent cannot claw it back, so there is nothing to look at.
-    if (depth <= kReverseFutilityMaxDepth &&
-        static_eval - kReverseFutilityMargin * depth >= beta) {
+    const int rfp_margin = kReverseFutilityMargin * depth - (improving ? 50 : 0);
+    if (depth <= kReverseFutilityMaxDepth && static_eval - rfp_margin >= beta) {
       return static_eval;
     }
 
     // Null move pruning.
     if (null_ok && depth >= kNullMoveMinDepth && static_eval >= beta) {
       const int reduction = kNullMoveBaseReduction + depth / kNullMoveDepthDivisor;
+      node.moved_pt = kNoPieceType;
+      node.moved_to = kSquareNone;
       pos_.DoNullMove();
       search_.tt_.Prefetch(pos_.Key());
       const int score = -AlphaBeta(depth - reduction - 1, -beta, -beta + 1, ply + 1, false);
@@ -525,13 +588,14 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     }
   }
 
-  Node& node = stack_[ply];
   const Color us = pos_.SideToMove();
   int best = -eval::kInfinite;
   Move best_move;
   Bound bound = Bound::kUpper;
   int quiets_tried = 0;
   int legal_moves = 0;
+  Move quiets_searched[64];
+  int quiets_searched_count = 0;
 
   if (in_check) {
     node.moves.Clear();
@@ -544,8 +608,13 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     for (int i = 0; i < node.moves.Size(); ++i) {
       const Move m = PickMove(ply, i);
       const bool quiet = IsQuiet(pos_, m);
-      if (quiet) ++quiets_tried;
+      if (quiet) {
+        ++quiets_tried;
+        if (quiets_searched_count < 64) quiets_searched[quiets_searched_count++] = m;
+      }
 
+      node.moved_pt = m.IsDrop() ? m.DroppedType() : TypeOf(pos_.PieceOn(m.From()));
+      node.moved_to = m.To();
       DoMove(m);
 
       int score;
@@ -585,7 +654,12 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
         bound = Bound::kLower;
         if (quiet) {
           UpdateKillers(ply, m);
-          UpdateHistory(us, m, depth);
+          UpdateCountermove(us, ply, m);
+          const int bonus = std::min(depth * depth * 16, 2048);
+          ApplyHistory(us, m, bonus);
+          for (int q = 0; q < quiets_searched_count - 1; ++q) {
+            ApplyHistory(us, quiets_searched[q], -bonus);
+          }
         }
         break;
       }
@@ -596,15 +670,16 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   }
 
   // Staged move generation when not in check: try TT move, captures/promotions,
-  // killers, and finally quiet moves/drops only when earlier stages fail to cut
-  // off. Legality is checked lazily via ComputePins in O(1) for nearly every
-  // move.
+  // killers, countermove, and finally quiet moves/drops only when earlier
+  // stages fail to cut off. Legality is checked lazily via ComputePins in O(1)
+  // for nearly every move.
   enum Stage {
     kStageTt,
     kStageGenTacticals,
     kStageTacticals,
     kStageKiller0,
     kStageKiller1,
+    kStageCounter,
     kStageGenQuiets,
     kStageQuiets,
     kStageDone,
@@ -615,6 +690,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   int move_idx = 0;
   Move tried_k0;
   Move tried_k1;
+  Move tried_cm;
   bool skip_quiets = false;
 
   const auto next_move = [&]() -> Move {
@@ -665,12 +741,28 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
             stage = kStageDone;
             return Move::None();
           }
-          stage = kStageGenQuiets;
+          stage = kStageCounter;
           const Move k1 = node.killers[1];
           if (!k1.IsNone() && k1 != tt_move && k1 != tried_k0 && movegen::IsPseudoLegal(pos_, k1) &&
               IsQuiet(pos_, k1) && movegen::IsMoveLegalNotInCheck(pos_, k1, pins)) {
             tried_k1 = k1;
             return k1;
+          }
+          break;
+        }
+
+        case kStageCounter: {
+          if (skip_quiets) {
+            stage = kStageDone;
+            return Move::None();
+          }
+          stage = kStageGenQuiets;
+          const Move cm = CountermoveFor(us, ply);
+          if (!cm.IsNone() && cm != tt_move && cm != tried_k0 && cm != tried_k1 &&
+              movegen::IsPseudoLegal(pos_, cm) && IsQuiet(pos_, cm) &&
+              movegen::IsMoveLegalNotInCheck(pos_, cm, pins)) {
+            tried_cm = cm;
+            return cm;
           }
           break;
         }
@@ -694,7 +786,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
           }
           while (move_idx < node.moves.Size()) {
             const Move m = PickMove(ply, move_idx++);
-            if (m == tt_move || m == tried_k0 || m == tried_k1) continue;
+            if (m == tt_move || m == tried_k0 || m == tried_k1 || m == tried_cm) continue;
             if (movegen::IsMoveLegalNotInCheck(pos_, m, pins)) return m;
           }
           stage = kStageDone;
@@ -715,7 +807,11 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
 
     if (prune_ok && best > -eval::kInfinite) {
       if (quiet) {
-        if (depth <= kLateMoveMaxDepth && quiets_tried >= kLateMoveCount[depth]) {
+        const int lmp_limit =
+            depth <= kLateMoveMaxDepth
+                ? (improving ? kLateMoveCount[depth] : (kLateMoveCount[depth] + 1) / 2 + 2)
+                : 0;
+        if (depth <= kLateMoveMaxDepth && quiets_tried >= lmp_limit) {
           skip_quiets = true;
           continue;
         }
@@ -727,8 +823,13 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
         continue;
       }
     }
-    if (quiet) ++quiets_tried;
+    if (quiet) {
+      ++quiets_tried;
+      if (quiets_searched_count < 64) quiets_searched[quiets_searched_count++] = m;
+    }
 
+    node.moved_pt = m.IsDrop() ? m.DroppedType() : TypeOf(pos_.PieceOn(m.From()));
+    node.moved_to = m.To();
     DoMove(m);
 
     int score;
@@ -740,6 +841,8 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       if (quiet && depth >= kLmrMinDepth && move_index >= kLmrMinMoveIndex) {
         reduction = Reduction(depth, move_index);
         if (pv_node) --reduction;
+        if (prune_ok && !improving) ++reduction;
+        reduction -= HistoryScore(us, m) / 8192;
         reduction = std::clamp(reduction, 0, std::max(child_depth - 1, 0));
       }
 
@@ -768,7 +871,12 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       bound = Bound::kLower;
       if (quiet) {
         UpdateKillers(ply, m);
-        UpdateHistory(us, m, depth);
+        UpdateCountermove(us, ply, m);
+        const int bonus = std::min(depth * depth * 16, 2048);
+        ApplyHistory(us, m, bonus);
+        for (int q = 0; q < quiets_searched_count - 1; ++q) {
+          ApplyHistory(us, quiets_searched[q], -bonus);
+        }
       }
       break;
     }
@@ -960,6 +1068,12 @@ void Search::SetThreads(int count) {
 }
 
 void Search::NewGame() {
+  tt_.Clear();
+  for (std::unique_ptr<Worker>& worker : workers_) worker->NewGame();
+  nnue::ClearCache();
+}
+
+void Search::NewPosition() {
   tt_.Reset();
   for (std::unique_ptr<Worker>& worker : workers_) worker->NewGame();
   nnue::ClearCache();
@@ -997,22 +1111,24 @@ std::string Search::BuildInfoLine(const SearchResult& result) const {
 }
 
 SearchResult Search::Think(Position& pos, const SearchLimits& limits) {
+  MoveList root_moves;
+  movegen::GenerateLegal(pos, root_moves);
+  if (root_moves.Empty()) {
+    stop_.store(false, std::memory_order_relaxed);
+    return SearchResult{};
+  }
+  return Think(pos, limits, root_moves[0]);
+}
+
+SearchResult Search::Think(const Position& pos, const SearchLimits& limits, Move fallback) {
   limits_ = limits;
   budget_ = ComputeTimeBudget(limits, pos.SideToMove());
   start_ = std::chrono::steady_clock::now();
 
   tt_.NewSearch();
 
-  SearchResult result;
-  MoveList root_moves;
-  movegen::GenerateLegal(pos, root_moves);
-  if (root_moves.Empty()) {
-    stop_.store(false, std::memory_order_relaxed);
-    return result;
-  }
-
   // Whatever happens from here on, there is a move to return.
-  for (std::unique_ptr<Worker>& worker : workers_) worker->Prepare(pos, root_moves[0]);
+  for (std::unique_ptr<Worker>& worker : workers_) worker->Prepare(pos, fallback);
 
   const int max_depth = limits.depth > 0 ? std::min(limits.depth, kMaxDepth) : kMaxDepth;
 
@@ -1020,7 +1136,7 @@ SearchResult Search::Think(Position& pos, const SearchLimits& limits) {
   workers_[0]->Iterate(max_depth);
   pool_->Wait();
 
-  result = workers_[0]->Result();
+  SearchResult result = workers_[0]->Result();
   result.nodes = TotalNodes();
   result.time_ms = ElapsedMs();
 

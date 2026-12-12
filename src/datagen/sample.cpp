@@ -70,9 +70,12 @@ bool SampleWriter::Write(const std::vector<Sample>& samples,
   for (size_t i = 0; i < samples.size(); ++i) samples[i].Encode(block.data() + i * kSampleBytes);
 
   std::string text;
-  for (const std::string& sfen : sfens) {
-    text += sfen;
-    text += '\n';
+  if (!sfens.empty()) {
+    text.reserve(sfens.size() * 88);
+    for (const std::string& sfen : sfens) {
+      text += sfen;
+      text += '\n';
+    }
   }
 
   std::lock_guard<std::mutex> lock(mutex_);

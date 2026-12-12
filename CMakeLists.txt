@@ -21,6 +21,7 @@ option(LUNA_BUILD_TESTS "Build unit tests" ON)
 # Turn this off to produce a binary for a pre-AVX2 machine; the scalar kernels
 # are always compiled in and the engine will simply evaluate more slowly.
 option(LUNA_ENABLE_AVX2 "Compile with AVX2 on x86-64" ON)
+option(LUNA_ENABLE_AVX512_VNNI "Compile with AVX-512 + VNNI on x86-64 (Zen 4 / Ice Lake+)" OFF)
 option(LUNA_ENABLE_LTO "Enable link-time optimization (IPO) on Release builds" ON)
 
 # The width of the feature transformer, which src/nnue/network.hpp defaults to
@@ -38,6 +39,7 @@ find_package(Threads REQUIRED)
 
 add_library(luna_engine
   src/core/attacks.cpp
+  src/core/bitboard.cpp
   src/core/move.cpp
   src/core/movegen.cpp
   src/core/perft.cpp
@@ -63,7 +65,14 @@ endif()
 target_compile_features(luna_engine PUBLIC cxx_std_20)
 target_link_libraries(luna_engine PUBLIC Threads::Threads)
 
-if(LUNA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
+if(LUNA_ENABLE_AVX512_VNNI AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
+  target_compile_definitions(luna_engine PUBLIC LUNA_NNUE_AVX512_VNNI_ENABLED=1)
+  if(MSVC)
+    target_compile_options(luna_engine PUBLIC /arch:AVX512)
+  else()
+    target_compile_options(luna_engine PUBLIC -mavx512f -mavx512bw -mavx512vl -mavx512vnni -mbmi -mbmi2 -mpopcnt)
+  endif()
+elseif(LUNA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
   if(MSVC)
     target_compile_options(luna_engine PUBLIC /arch:AVX2)
   else()
