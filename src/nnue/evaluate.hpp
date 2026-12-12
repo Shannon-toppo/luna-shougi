@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "core/position.hpp"
@@ -76,7 +77,26 @@ class EvalState {
     bool computed = false;
   };
 
+  // Finny table entry: caches the last computed half-accumulator and piece
+  // layout for each (perspective, king square), turning king-move refreshes
+  // into small incremental updates instead of 38-row rebuilds.
+  struct alignas(kSimdAlignment) FinnyEntry {
+    std::array<int16_t, kTransformedDim> acc;
+    std::array<Piece, kSquareNb> board{};
+    std::array<std::array<int8_t, kPieceTypeNb>, kColorNb> hand{};
+    bool valid = false;
+  };
+
+  using FinnyTable = std::array<std::array<FinnyEntry, kSquareNb>, kColorNb>;
+
+  void RefreshHalfWithFinny(const Network& net,
+                            Accumulator& acc,
+                            Color perspective,
+                            const Position& pos);
+
   std::array<Slot, kMaxSlots> slots_{};
+  std::unique_ptr<FinnyTable> finny_;
+  uint32_t net_generation_ = 0;
   int root_undo_depth_ = 0;
 };
 

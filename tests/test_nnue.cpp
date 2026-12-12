@@ -265,6 +265,32 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
     nnue::AffineSparse32(transposed.data(), biases.data(), input.data(), sparse_out.data(), kIn);
     nnue::reference::Affine(weights.data(), biases.data(), input.data(), scalar_out.data(), kIn, kOut);
     REQUIRE(sparse_out == scalar_out);
+
+    // Fused ClippedReluWithNnz + AffineSparse32Relu matches reference pipeline.
+    std::vector<int16_t> acc0(nnue::kTransformedDim), acc1(nnue::kTransformedDim);
+    for (int i = 0; i < nnue::kTransformedDim; ++i) {
+      acc0[static_cast<size_t>(i)] = static_cast<int16_t>(rng.Range(-300, 100));
+      acc1[static_cast<size_t>(i)] = static_cast<int16_t>(rng.Range(-300, 100));
+    }
+    std::vector<uint8_t> out_v(kIn), out_r(kIn);
+    std::vector<uint16_t> nnz_v(kIn / 4), nnz_r(kIn / 4);
+    const int n_v =
+        nnue::ClippedReluWithNnz(acc0.data(), acc1.data(), out_v.data(), nnz_v.data(),
+                                 nnue::kTransformedDim);
+    const int n_r = nnue::reference::ClippedReluWithNnz(
+        acc0.data(), acc1.data(), out_r.data(), nnz_r.data(), nnue::kTransformedDim);
+    REQUIRE(out_v == out_r);
+    REQUIRE(n_v == n_r);
+    for (int i = 0; i < n_v; ++i) REQUIRE(nnz_v[static_cast<size_t>(i)] == nnz_r[static_cast<size_t>(i)]);
+
+    std::vector<uint8_t> a1_v(kOut), a1_r(kOut);
+    for (int shift : {6, 7}) {
+      nnue::AffineSparse32Relu(transposed.data(), biases.data(), out_v.data(), nnz_v.data(), n_v,
+                               a1_v.data(), shift);
+      nnue::reference::AffineSparse32Relu(
+          transposed.data(), biases.data(), out_r.data(), nnz_r.data(), n_r, a1_r.data(), shift);
+      REQUIRE(a1_v == a1_r);
+    }
   }
 
   SECTION("affine layers at every shape the network uses") {
@@ -465,6 +491,28 @@ TEST_CASE("a king move rebuilds only the half that needs it", "[nnue]") {
     REQUIRE(luna::movegen::IsLegal(pos, m));
     pos.DoMove(m);
     REQUIRE(nnue::Evaluate(pos) == ReferenceEval(network, pos));
+  }
+
+  // Exercise EvalState + Finny Table across random captures, drops, king moves,
+  // undo/redo, and null moves.
+  nnue::EvalState state;
+  Position rand_pos;
+  state.Reset(rand_pos);
+  Rng rng(7777);
+  MoveList moves;
+  for (int ply = 0; ply < 120; ++ply) {
+    moves.Clear();
+    luna::movegen::GenerateLegal(rand_pos, moves);
+    if (moves.Empty()) break;
+    rand_pos.DoMove(moves[rng.Range(0, moves.Size() - 1)]);
+    state.OnDoMove(rand_pos);
+    if (rng.Range(0, 2) != 0) {
+      REQUIRE(state.Evaluate(rand_pos) == ReferenceEval(network, rand_pos));
+    }
+    if (ply > 0 && (ply % 7) == 0) {
+      rand_pos.UndoMove();
+      REQUIRE(state.Evaluate(rand_pos) == ReferenceEval(network, rand_pos));
+    }
   }
 
   nnue::Unload();

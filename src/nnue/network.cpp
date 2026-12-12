@@ -184,21 +184,25 @@ int Network::Propagate(const Accumulator& acc, Color side_to_move) const {
   // The side to move goes first, always. The network is trained that way, and
   // it is the only thing that tells it whose turn it is.
   alignas(kSimdAlignment) std::array<uint8_t, kL1In> input;
-  ClippedRelu(acc.half[side_to_move].data(), input.data(), kTransformedDim);
-  ClippedRelu(
-      acc.half[Opponent(side_to_move)].data(), input.data() + kTransformedDim, kTransformedDim);
+  alignas(kSimdAlignment) std::array<uint8_t, kL1Out> a1;
+  const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
 
-  alignas(kSimdAlignment) std::array<int32_t, kL1Out> l1;
   if (sparse_ready_ && kL1Out == 32) {
-    AffineSparse32(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
-                   l1.data(), kL1In);
+    uint16_t nnz[kL1In / 4];
+    const int nnz_count = ClippedReluWithNnz(acc.half[side_to_move].data(),
+                                             acc.half[Opponent(side_to_move)].data(),
+                                             input.data(), nnz, kTransformedDim);
+    AffineSparse32Relu(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
+                       nnz, nnz_count, a1.data(), l1_scale_bits);
   } else {
+    ClippedRelu(acc.half[side_to_move].data(), input.data(), kTransformedDim);
+    ClippedRelu(
+        acc.half[Opponent(side_to_move)].data(), input.data() + kTransformedDim, kTransformedDim);
+    alignas(kSimdAlignment) std::array<int32_t, kL1Out> l1;
     Affine(
         weights_.l1_weight.data(), weights_.l1_bias.data(), input.data(), l1.data(), kL1In, kL1Out);
+    ClippedRelu32(l1.data(), a1.data(), kL1Out, l1_scale_bits);
   }
-  const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
-  alignas(kSimdAlignment) std::array<uint8_t, kL1Out> a1;
-  ClippedRelu32(l1.data(), a1.data(), kL1Out, l1_scale_bits);
 
   alignas(kSimdAlignment) std::array<int32_t, kL2Out> l2;
   Affine(weights_.l2_weight.data(), weights_.l2_bias.data(), a1.data(), l2.data(), kL2In, kL2Out);
