@@ -105,6 +105,29 @@ class SampleFiles:
         return out
 
 
+    def read_indices(self, indices: np.ndarray) -> np.ndarray:
+        """Read arbitrary global sample indices with one open per touched file."""
+        indices = np.asarray(indices, dtype=np.int64)
+        out = np.empty(len(indices), dtype=SAMPLE_DTYPE)
+        if len(indices) == 0:
+            return out
+        file_ids = np.searchsorted(self.offsets, indices, side="right") - 1
+        for file_idx in np.unique(file_ids):
+            mask = file_ids == file_idx
+            positions = np.flatnonzero(mask)
+            local_indices = indices[mask] - int(self.offsets[file_idx])
+            with open(self.paths[int(file_idx)], "rb") as handle:
+                buf = bytearray(len(local_indices) * SAMPLE_BYTES)
+                mv = memoryview(buf)
+                for k, local in enumerate(local_indices):
+                    handle.seek(int(local) * SAMPLE_BYTES)
+                    read_n = handle.readinto(mv[k * SAMPLE_BYTES : (k + 1) * SAMPLE_BYTES])
+                    if read_n != SAMPLE_BYTES:
+                        raise IOError(f"{self.paths[int(file_idx)]} ended early")
+            out[positions] = np.frombuffer(buf, dtype=SAMPLE_DTYPE)
+        return out
+
+
 def to_batch(samples: np.ndarray) -> Batch:
     black, white = features.halfkp_indices(
         samples["bona"], samples["king_black"], samples["king_white"]
@@ -131,7 +154,7 @@ def sample_evenly(paths: Sequence[str], count: int) -> Batch:
     """
     files = SampleFiles(paths)
     index = np.linspace(0, len(files) - 1, min(count, len(files))).astype(np.int64)
-    return to_batch(np.concatenate([files.read(int(i), 1) for i in index]))
+    return to_batch(files.read_indices(index))
 
 
 class StreamingLoader:

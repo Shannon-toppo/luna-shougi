@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
+
 #include "core/move.hpp"
 
 namespace luna {
@@ -24,37 +28,53 @@ struct TtProbe {
   Bound bound = Bound::kNone;
 };
 
-// One entry per slot, indexed by the low bits of the Zobrist key and verified
-// against its high 16 bits.
+// 4-way set-associative transposition table. Each bucket holds four 64-bit
+// atomic entries (32 bytes, fitting inside half a cache line) so one cache
+// fetch probes four ways and dramatically lowers hash collisions compared to
+// direct mapping.
 //
-// Sixteen bits of tag is not a proof of identity, and neither was the 32 the
-// table used to carry: callers must treat a probed move as a hint and check it
-// against generated moves before playing it. What sixteen buys is that the
-// whole entry fits in one 64-bit word, which is what makes the table safe to
-// share between search threads without a lock. A reader always sees a whole
-// entry, never a key from one position with a score from another. Two
-// positions landing on the same slot with the same tag stay possible, at
-// roughly one probe in 65536 of the ones that collide at all, and the search
-// carries that risk the way every engine does.
+// Each 64-bit word is self-contained (lock-free under Lazy SMP):
 //
-// Stores race with each other and the loser is simply overwritten. Nothing is
-// lost that another search will not find again.
+//   bits  0-7   generation in the high 6 bits, Bound in the low 2
+//   bits  8-15  depth
+//   bits 16-31  value
+//   bits 32-47  move
+//   bits 48-63  tag, the high 16 bits of the Zobrist key
+//
+// Callers must still validate probed moves against the position because a
+// 16-bit tag can collide once in ~65536 bucket hits.
 class TranspositionTable {
  public:
   static constexpr size_t kDefaultSizeMb = 64;
   static constexpr size_t kMaxSizeMb = 4096;
+  static constexpr size_t kClusterSize = 4;
 
   TranspositionTable() { Resize(kDefaultSizeMb); }
 
-  // Rounds the entry count down to a power of two and clears the table. Sizes
-  // below one entry's worth are rounded up to a single entry.
-  //
+  // Rounds the total entry count down to a power of two and clears the table.
   // Not safe while a search is running.
   void Resize(size_t mb);
   void Clear();
 
+  // O(1) logical clear: invalidates all existing entries by advancing the
+  // generation floor, falling back to a physical Clear() only once every 63
+  // resets when the 6-bit generation wraps.
+  void Reset();
+
   // Ages the table so entries from earlier searches become replaceable.
   void NewSearch();
+
+  // Prefetches the bucket for `key` into L1/L2 cache right after DoMove.
+  void Prefetch(uint64_t key) const {
+    const void* addr = &clusters_[key & mask_];
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(addr, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(addr), _MM_HINT_T0);
+#else
+    (void)addr;
+#endif
+  }
 
   // `ply` undoes the mate-score encoding applied by Store.
   bool Probe(uint64_t key, int ply, TtProbe& out) const;
@@ -63,22 +83,17 @@ class TranspositionTable {
   // the root before being stored.
   void Store(uint64_t key, int ply, int depth, int value, Bound bound, Move move);
 
-  // Permille of slots holding an entry from the current search, sampled over
-  // the first 1000 slots. This is what USI "hashfull" wants.
+  // Permille of entries holding a result from the current search, sampled over
+  // the first 1000 entries. This is what USI "hashfull" wants.
   int HashFull() const;
 
-  size_t EntryCount() const { return entries_.size(); }
+  size_t EntryCount() const { return clusters_.size() * kClusterSize; }
 
  private:
-  // The packed entry, low bits first:
-  //
-  //   bits  0-7   generation in the high 6 bits, Bound in the low 2
-  //   bits  8-15  depth
-  //   bits 16-31  value
-  //   bits 32-47  move
-  //   bits 48-63  tag, the high 16 bits of the Zobrist key
-  //
-  // An all-zero word has Bound::kNone and so reads as empty.
+  struct alignas(32) Cluster {
+    std::atomic<uint64_t> entries[kClusterSize];
+  };
+
   static constexpr uint8_t kBoundMask = 3;
   static constexpr uint8_t kGenerationStep = 4;
 
@@ -93,9 +108,10 @@ class TranspositionTable {
 
   static uint16_t TagFor(uint64_t key) { return static_cast<uint16_t>(key >> 48); }
 
-  std::vector<std::atomic<uint64_t>> entries_;
+  std::vector<Cluster> clusters_;
   size_t mask_ = 0;
   uint8_t generation_ = 0;
+  uint8_t clear_gen_ = 0;
 };
 
 }  // namespace luna

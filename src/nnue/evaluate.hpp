@@ -52,4 +52,32 @@ int Evaluate(const Position& pos);
 // was computed for — but it keeps a long game from holding on to the memory.
 void ClearCache();
 
+// Per-worker accumulator stack owned directly by Search::Worker. Avoids TLS
+// lookup, vector bounds resizing, and Zobrist key probing on the search hot
+// path while supporting lazy incremental updates and zero-cost null moves.
+class EvalState {
+ public:
+  static constexpr int kMaxSlots = 140;
+
+  void Reset(const Position& root);
+
+  // Marks the slot for the position just reached by DoMove as uncomputed.
+  // DoNullMove leaves the accumulator unchanged and does not call this.
+  void OnDoMove(const Position& pos) {
+    const int idx = pos.UndoableMoves() - root_undo_depth_;
+    if (idx >= 0 && idx < kMaxSlots) slots_[static_cast<size_t>(idx)].computed = false;
+  }
+
+  int Evaluate(const Position& pos);
+
+ private:
+  struct Slot {
+    Accumulator acc;
+    bool computed = false;
+  };
+
+  std::array<Slot, kMaxSlots> slots_{};
+  int root_undo_depth_ = 0;
+};
+
 }  // namespace luna::nnue

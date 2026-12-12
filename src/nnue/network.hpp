@@ -193,8 +193,9 @@ struct alignas(kSimdAlignment) Accumulator {
 struct Weights {
   AlignedBuffer<int16_t> ft_weight;  // [kFeatureDimensions][kTransformedDim]
   AlignedBuffer<int16_t> ft_bias;    // [kTransformedDim]
-  AlignedBuffer<int8_t> l1_weight;   // [kL1Out][kL1In]
-  AlignedBuffer<int32_t> l1_bias;    // [kL1Out]
+  AlignedBuffer<int8_t> l1_weight;         // [kL1Out][kL1In]
+  AlignedBuffer<int8_t> l1_weight_sparse;  // [kL1In / 4][kL1Out][4]
+  AlignedBuffer<int32_t> l1_bias;          // [kL1Out]
   AlignedBuffer<int8_t> l2_weight;   // [kL2Out][kL2In]
   AlignedBuffer<int32_t> l2_bias;    // [kL2Out]
   AlignedBuffer<int8_t> l3_weight;   // [kL3In]
@@ -239,9 +240,15 @@ class Network {
   // from `side_to_move`'s point of view.
   int Propagate(const Accumulator& acc, Color side_to_move) const;
 
+  // Rebuilds the transposed L1 weight layout used by AffineSparse32. Called
+  // automatically by ReadFrom(); callers that mutate Parameters() directly can
+  // call this to opt into the sparse kernel, or leave it unset to use dense.
+  void PrepareSparseWeights();
+
  private:
   Weights weights_;
   bool loaded_ = false;
+  bool sparse_ready_ = false;
 };
 
 }  // namespace luna::nnue

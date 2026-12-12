@@ -69,7 +69,10 @@ class MoveList {
   const Move* end() const { return moves_.data() + size_; }
 
  private:
-  std::array<Move, kMaxMoves> moves_{};
+  // Intentionally uninitialized: only slots [0, size_) are read, and skipping
+  // zero-fill avoids a 2KB memset every time a MoveList is constructed on the
+  // hot path.
+  std::array<Move, kMaxMoves> moves_;
   int size_ = 0;
 };
 

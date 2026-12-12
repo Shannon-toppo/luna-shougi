@@ -106,9 +106,9 @@ class HalfKP(nn.Module):
 
         # The side to move goes first, which is the only thing telling the
         # network whose turn it is. The engine concatenates the same way.
-        stm = stm.unsqueeze(1)
-        own = black_half * (1.0 - stm) + white_half * stm
-        opponent = black_half * stm + white_half * (1.0 - stm)
+        white_to_move = stm.unsqueeze(1) > 0.5
+        own = torch.where(white_to_move, white_half, black_half)
+        opponent = torch.where(white_to_move, black_half, white_half)
 
         x = torch.cat([own, opponent], dim=1).clamp(0.0, 1.0)
         x = self.l1(x).clamp(0.0, 1.0)

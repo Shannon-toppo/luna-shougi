@@ -73,29 +73,44 @@ TEST_CASE("a shallower result does not evict a deeper one from the same search",
   tt.Resize(1);
   tt.NewSearch();
 
-  const uint64_t other_key = kKey ^ (1ULL << 63);  // same slot, different tag
-  tt.Store(kKey, 0, 10, 100, luna::Bound::kExact, luna::Move::None());
-  tt.Store(other_key, 0, 2, 200, luna::Bound::kExact, luna::Move::None());
+  // Fill all ways in the cluster with deep entries from the current search.
+  for (uint64_t w = 0; w < luna::TranspositionTable::kClusterSize; ++w) {
+    const uint64_t key = kKey ^ (w << 48);
+    tt.Store(key, 0, 10, 100 + static_cast<int>(w), luna::Bound::kExact, luna::Move::None());
+  }
+  // A shallower entry mapping to the same cluster must not evict any of them.
+  const uint64_t shallow_key = kKey ^ (0x1234ULL << 48);
+  tt.Store(shallow_key, 0, 2, 200, luna::Bound::kExact, luna::Move::None());
 
   luna::TtProbe probe;
   REQUIRE(tt.Probe(kKey, 0, probe));
   REQUIRE(probe.value == 100);
+  REQUIRE_FALSE(tt.Probe(shallow_key, 0, probe));
 }
 
 TEST_CASE("entries from an earlier search are replaceable", "[tt]") {
   luna::TranspositionTable tt;
   tt.Resize(1);
   tt.NewSearch();
-  tt.Store(kKey, 0, 10, 100, luna::Bound::kExact, luna::Move::None());
+  // Fill the entire cluster with entries from the earlier search.
+  for (uint64_t w = 0; w < luna::TranspositionTable::kClusterSize; ++w) {
+    const uint64_t key = kKey ^ (w << 48);
+    tt.Store(key, 0, 10, 100 + static_cast<int>(w), luna::Bound::kExact, luna::Move::None());
+  }
 
   tt.NewSearch();
-  const uint64_t other_key = kKey ^ (1ULL << 63);
+  const uint64_t other_key = kKey ^ (0x1234ULL << 48);
   tt.Store(other_key, 0, 2, 200, luna::Bound::kExact, luna::Move::None());
 
   luna::TtProbe probe;
-  REQUIRE_FALSE(tt.Probe(kKey, 0, probe));
   REQUIRE(tt.Probe(other_key, 0, probe));
   REQUIRE(probe.value == 200);
+  // One of the four stale entries had to be evicted to make room.
+  int surviving = 0;
+  for (uint64_t w = 0; w < luna::TranspositionTable::kClusterSize; ++w) {
+    if (tt.Probe(kKey ^ (w << 48), 0, probe)) ++surviving;
+  }
+  REQUIRE(surviving == static_cast<int>(luna::TranspositionTable::kClusterSize) - 1);
 }
 
 TEST_CASE("Resize gives a power-of-two entry count and empties the table", "[tt]") {
@@ -120,9 +135,11 @@ TEST_CASE("hashfull is zero on an empty table and rises as it fills", "[tt]") {
   tt.NewSearch();
   REQUIRE(tt.HashFull() == 0);
 
-  // Slots 0..499 of the 1000 sampled, so half of the sample.
-  for (uint64_t i = 0; i < 500; ++i) {
-    tt.Store(i, 0, 1, 0, luna::Bound::kExact, luna::Move::None());
+  // Fill two ways in each of the first 250 clusters (1000 sampled entries):
+  // 500 of 1000 entries -> hashfull 500.
+  for (uint64_t bucket = 0; bucket < 250; ++bucket) {
+    tt.Store(bucket | (1ULL << 48), 0, 1, 0, luna::Bound::kExact, luna::Move::None());
+    tt.Store(bucket | (2ULL << 48), 0, 1, 0, luna::Bound::kExact, luna::Move::None());
   }
   REQUIRE(tt.HashFull() == 500);
 }

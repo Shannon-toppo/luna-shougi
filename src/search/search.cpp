@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -122,16 +124,6 @@ int MaterialGain(const Position& pos, Move m) {
   return gain;
 }
 
-// Every static evaluation the search takes goes through here, so that the
-// debug dump sees the same numbers the search does and nothing can be
-// evaluated behind its back. With no dump open this is eval::Evaluate plus a
-// relaxed load of a bool.
-int EvaluateAt(const Position& pos, eval::dump::Site site, int ply, int worker) {
-  const int score = eval::Evaluate(pos);
-  if (eval::dump::Enabled()) eval::dump::Record(pos, score, site, ply, worker);
-  return score;
-}
-
 }  // namespace
 
 // One thread's search. Everything a search touches that is not the
@@ -152,6 +144,8 @@ class Search::Worker {
   // Sets up for one search of `root`, which is copied.
   void Prepare(const Position& root, Move fallback) {
     pos_ = root;
+    use_nnue_ = nnue::IsLoaded();
+    if (use_nnue_) eval_state_.Reset(pos_);
     nodes_.store(0, std::memory_order_relaxed);
     local_nodes_ = 0;
     seldepth_ = 0;
@@ -183,14 +177,29 @@ class Search::Worker {
   static constexpr int kHistoryOriginNb = kSquareNb + kPieceTypeNb;
 
   int AlphaBeta(int depth, int alpha, int beta, int ply, bool null_ok);
-  int Quiescence(int alpha, int beta, int ply);
+  int Quiescence(int alpha, int beta, int ply, bool in_check);
 
   void ScoreMoves(int ply, Move tt_move);
+  void ScoreTacticals(int ply, Move tt_move = Move::None());
+  void ScoreQuiets(int ply, Color us);
   Move PickMove(int ply, int index);
   void UpdateKillers(int ply, Move m);
   void UpdateHistory(Color us, Move m, int depth);
   int& HistoryOf(Color us, Move m);
   void UpdatePv(int ply, Move m);
+
+  int Evaluate(eval::dump::Site site, int ply) {
+    const int score =
+        (use_nnue_ && nnue::CanEvaluate(pos_)) ? eval_state_.Evaluate(pos_) : eval::Evaluate(pos_);
+    if (eval::dump::Enabled()) eval::dump::Record(pos_, score, site, ply, id_);
+    return score;
+  }
+
+  void DoMove(Move m) {
+    pos_.DoMove(m);
+    search_.tt_.Prefetch(pos_.Key());
+    if (use_nnue_) eval_state_.OnDoMove(pos_);
+  }
 
   bool ShouldStop();
   bool Stopped() const { return search_.stop_.load(std::memory_order_relaxed); }
@@ -198,6 +207,8 @@ class Search::Worker {
   Search& search_;
   int id_;
   Position pos_;
+  bool use_nnue_ = false;
+  nnue::EvalState eval_state_;
 
   std::vector<Node> stack_;
   std::vector<int> history_;
@@ -206,10 +217,10 @@ class Search::Worker {
   std::array<std::array<Move, kMaxPly>, kMaxPly + 1> pv_{};
   std::array<int, kMaxPly + 1> pv_length_{};
 
-  // Published so that the main thread can total up the search's node count
-  // while the others are still running; `local_nodes_` is the copy the hot
-  // path actually counts with.
-  std::atomic<int64_t> nodes_{0};
+  // Published periodically so the main thread can total up the search's node
+  // count without paying an atomic store on every node; `local_nodes_` is the
+  // copy the hot path actually counts with.
+  alignas(64) std::atomic<int64_t> nodes_{0};
   int64_t local_nodes_ = 0;
   int seldepth_ = 0;
   SearchResult result_;
@@ -267,6 +278,32 @@ void Search::Worker::ScoreMoves(int ply, Move tt_move) {
   }
 }
 
+void Search::Worker::ScoreTacticals(int ply, Move tt_move) {
+  Node& node = stack_[ply];
+  for (int i = 0; i < node.moves.Size(); ++i) {
+    const Move m = node.moves[i];
+    if (m == tt_move) {
+      node.scores[i] = kTtMoveScore;
+      continue;
+    }
+    const Piece captured = pos_.PieceOn(m.To());
+    const PieceType mover = TypeOf(pos_.PieceOn(m.From()));
+    int tactical = 0;
+    if (captured != kNoPiece) {
+      tactical += eval::CaptureValue(TypeOf(captured)) * 16 - eval::PieceValue(mover);
+    }
+    if (m.IsPromotion()) tactical += eval::PromotionGain(mover);
+    node.scores[i] = kTacticalBase + std::max(tactical, 1);
+  }
+}
+
+void Search::Worker::ScoreQuiets(int ply, Color us) {
+  Node& node = stack_[ply];
+  for (int i = 0; i < node.moves.Size(); ++i) {
+    node.scores[i] = HistoryOf(us, node.moves[i]);
+  }
+}
+
 Move Search::Worker::PickMove(int ply, int index) {
   Node& node = stack_[ply];
   int best = index;
@@ -296,10 +333,12 @@ bool Search::Worker::ShouldStop() {
   // exactly rather than every 1024 nodes.
   const bool solo = search_.workers_.size() == 1;
   const bool sample = (local_nodes_ & kTimeCheckMask) == 0;
+  if (sample) nodes_.store(local_nodes_, std::memory_order_relaxed);
 
   if (search_.limits_.nodes > 0 && (solo || sample)) {
     const int64_t counted = solo ? local_nodes_ : search_.TotalNodes();
     if (counted >= search_.limits_.nodes) {
+      nodes_.store(local_nodes_, std::memory_order_relaxed);
       search_.Stop();
       return true;
     }
@@ -312,15 +351,26 @@ bool Search::Worker::ShouldStop() {
   return false;
 }
 
-int Search::Worker::Quiescence(int alpha, int beta, int ply) {
+int Search::Worker::Quiescence(int alpha, int beta, int ply, bool in_check) {
+  const bool pv_node = beta - alpha > 1;
+  const int orig_alpha = alpha;
+
   ++local_nodes_;
-  nodes_.store(local_nodes_, std::memory_order_relaxed);
   if (ShouldStop()) return eval::kDraw;
 
   seldepth_ = std::max(seldepth_, ply);
-  if (ply >= kMaxPly) return EvaluateAt(pos_, eval::dump::Site::kHorizon, ply, id_);
+  if (ply >= kMaxPly) return Evaluate(eval::dump::Site::kHorizon, ply);
 
-  const bool in_check = pos_.InCheck();
+  TtProbe probe;
+  Move tt_move;
+  if (search_.tt_.Probe(pos_.Key(), ply, probe)) {
+    tt_move = probe.move;
+    if (!pv_node) {
+      if (probe.bound == Bound::kExact) return probe.value;
+      if (probe.bound == Bound::kLower && probe.value >= beta) return probe.value;
+      if (probe.bound == Bound::kUpper && probe.value <= alpha) return probe.value;
+    }
+  }
 
   // Standing pat: the side to move is not obliged to capture, so the static
   // evaluation is a lower bound on what it can get. That reasoning does not
@@ -328,7 +378,7 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply) {
   int best = -eval::kInfinite;
   int stand_pat = 0;
   if (!in_check) {
-    stand_pat = EvaluateAt(pos_, eval::dump::Site::kStandPat, ply, id_);
+    stand_pat = Evaluate(eval::dump::Site::kStandPat, ply);
     best = stand_pat;
     if (best >= beta) return best;
     alpha = std::max(alpha, best);
@@ -336,39 +386,55 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply) {
 
   Node& node = stack_[ply];
   node.moves.Clear();
+  Move best_move;
   if (in_check) {
     movegen::GenerateLegal(pos_, node.moves);
     if (node.moves.Empty()) return -eval::kMate + ply;
-  } else {
-    movegen::GenerateLegalCaptures(pos_, node.moves);
+    ScoreMoves(ply, tt_move);
+
+    for (int i = 0; i < node.moves.Size(); ++i) {
+      const Move m = PickMove(ply, i);
+      DoMove(m);
+      const int score = -Quiescence(-beta, -alpha, ply + 1, pos_.InCheck());
+      pos_.UndoMove();
+      if (Stopped()) return eval::kDraw;
+
+      if (score > best) {
+        best = score;
+        best_move = m;
+        if (score > alpha) {
+          alpha = score;
+          if (score >= beta) break;
+        }
+      }
+    }
+    const Bound bound =
+        best >= beta ? Bound::kLower : (best > orig_alpha ? Bound::kExact : Bound::kUpper);
+    search_.tt_.Store(pos_.Key(), ply, 0, best, bound, best_move);
+    return best;
   }
 
-  ScoreMoves(ply, Move::None());
+  movegen::GeneratePseudoLegalCaptures(pos_, node.moves);
+  ScoreTacticals(ply, tt_move);
+  const movegen::PinInfo pins = movegen::ComputePins(pos_, pos_.SideToMove());
 
   for (int i = 0; i < node.moves.Size(); ++i) {
     const Move m = PickMove(ply, i);
 
-    // Neither of these applies in check, where the move is not being played
-    // for what it wins but because the king has to get out of the way.
-    if (!in_check) {
-      // Delta pruning. Winning the piece outright, promotion included, still
-      // leaves the side to move short of alpha by more than one move's worth
-      // of positional swing, so the move cannot rescue the position.
-      if (stand_pat + MaterialGain(pos_, m) + kDeltaMargin <= alpha) continue;
+    // Delta pruning and SEE run before legality checking so pruned captures
+    // pay nothing for king-safety verification.
+    if (stand_pat + MaterialGain(pos_, m) + kDeltaMargin <= alpha) continue;
+    if (!SeeGe(pos_, m, 0)) continue;
+    if (!movegen::IsMoveLegalNotInCheck(pos_, m, pins)) continue;
 
-      // Captures that lose the exchange are the whole reason an unpruned
-      // quiescence search explodes: every piece in hand offers another way to
-      // start a losing trade, and each one drags the search a ply deeper.
-      if (!SeeGe(pos_, m, 0)) continue;
-    }
-
-    pos_.DoMove(m);
-    const int score = -Quiescence(-beta, -alpha, ply + 1);
+    DoMove(m);
+    const int score = -Quiescence(-beta, -alpha, ply + 1, pos_.InCheck());
     pos_.UndoMove();
     if (Stopped()) return eval::kDraw;
 
     if (score > best) {
       best = score;
+      best_move = m;
       if (score > alpha) {
         alpha = score;
         if (score >= beta) break;
@@ -376,6 +442,9 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply) {
     }
   }
 
+  const Bound bound =
+      best >= beta ? Bound::kLower : (best > orig_alpha ? Bound::kExact : Bound::kUpper);
+  search_.tt_.Store(pos_.Key(), ply, 0, best, bound, best_move);
   return best;
 }
 
@@ -387,7 +456,6 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   const bool pv_node = beta - alpha > 1;
 
   ++local_nodes_;
-  nodes_.store(local_nodes_, std::memory_order_relaxed);
   pv_length_[ply] = 0;
   if (ShouldStop()) return eval::kDraw;
 
@@ -401,7 +469,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     if (alpha >= beta) return alpha;
   }
 
-  if (ply >= kMaxPly) return EvaluateAt(pos_, eval::dump::Site::kHorizon, ply, id_);
+  if (ply >= kMaxPly) return Evaluate(eval::dump::Site::kHorizon, ply);
 
   // Being in check means the position is unsettled and the reply is nearly
   // forced, so it is cheap to look one ply further. This also keeps the
@@ -409,7 +477,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   const bool in_check = pos_.InCheck();
   if (in_check && depth < kMaxDepth) ++depth;
 
-  if (depth <= 0) return Quiescence(alpha, beta, ply);
+  if (depth <= 0) return Quiescence(alpha, beta, ply, false);
 
   TtProbe probe;
   Move tt_move;
@@ -432,7 +500,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   int static_eval = 0;
 
   if (prune_ok) {
-    static_eval = EvaluateAt(pos_, eval::dump::Site::kPrune, ply, id_);
+    static_eval = Evaluate(eval::dump::Site::kPrune, ply);
 
     // Reverse futility. Being this far above beta with this little depth left
     // means the opponent cannot claw it back, so there is nothing to look at.
@@ -445,6 +513,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     if (null_ok && depth >= kNullMoveMinDepth && static_eval >= beta) {
       const int reduction = kNullMoveBaseReduction + depth / kNullMoveDepthDivisor;
       pos_.DoNullMove();
+      search_.tt_.Prefetch(pos_.Key());
       const int score = -AlphaBeta(depth - reduction - 1, -beta, -beta + 1, ply + 1, false);
       pos_.UndoNullMove();
       if (Stopped()) return eval::kDraw;
@@ -457,63 +526,219 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   }
 
   Node& node = stack_[ply];
-  node.moves.Clear();
-  movegen::GenerateLegal(pos_, node.moves);
-  // Shogi has no stalemate: no legal move means mated, whether in check or not.
-  if (node.moves.Empty()) return -eval::kMate + ply;
-
-  ScoreMoves(ply, tt_move);
-
   const Color us = pos_.SideToMove();
   int best = -eval::kInfinite;
   Move best_move;
   Bound bound = Bound::kUpper;
   int quiets_tried = 0;
+  int legal_moves = 0;
 
-  for (int i = 0; i < node.moves.Size(); ++i) {
-    const Move m = PickMove(ply, i);
+  if (in_check) {
+    node.moves.Clear();
+    movegen::GenerateLegal(pos_, node.moves);
+    // Shogi has no stalemate: no legal move means mated, whether in check or not.
+    if (node.moves.Empty()) return -eval::kMate + ply;
+
+    ScoreMoves(ply, tt_move);
+
+    for (int i = 0; i < node.moves.Size(); ++i) {
+      const Move m = PickMove(ply, i);
+      const bool quiet = IsQuiet(pos_, m);
+      if (quiet) ++quiets_tried;
+
+      DoMove(m);
+
+      int score;
+      const int child_depth = depth - 1;
+      if (i == 0) {
+        score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true);
+      } else {
+        int reduction = 0;
+        if (quiet && depth >= kLmrMinDepth && i >= kLmrMinMoveIndex) {
+          reduction = Reduction(depth, i);
+          if (pv_node) --reduction;
+          reduction = std::clamp(reduction, 0, std::max(child_depth - 1, 0));
+        }
+
+        score = -AlphaBeta(child_depth - reduction, -alpha - 1, -alpha, ply + 1, true);
+        if (reduction > 0 && score > alpha) {
+          score = -AlphaBeta(child_depth, -alpha - 1, -alpha, ply + 1, true);
+        }
+        if (pv_node && score > alpha && score < beta) {
+          score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true);
+        }
+      }
+
+      pos_.UndoMove();
+      if (Stopped()) return eval::kDraw;
+
+      if (score <= best) continue;
+      best = score;
+      best_move = m;
+      if (score <= alpha) continue;
+
+      alpha = score;
+      bound = Bound::kExact;
+      UpdatePv(ply, m);
+
+      if (score >= beta) {
+        bound = Bound::kLower;
+        if (quiet) {
+          UpdateKillers(ply, m);
+          UpdateHistory(us, m, depth);
+        }
+        break;
+      }
+    }
+
+    search_.tt_.Store(pos_.Key(), ply, depth, best, bound, best_move);
+    return best;
+  }
+
+  // Staged move generation when not in check: try TT move, captures/promotions,
+  // killers, and finally quiet moves/drops only when earlier stages fail to cut
+  // off. Legality is checked lazily via ComputePins in O(1) for nearly every
+  // move.
+  enum Stage {
+    kStageTt,
+    kStageGenTacticals,
+    kStageTacticals,
+    kStageKiller0,
+    kStageKiller1,
+    kStageGenQuiets,
+    kStageQuiets,
+    kStageDone,
+  };
+
+  const movegen::PinInfo pins = movegen::ComputePins(pos_, us);
+  Stage stage = kStageTt;
+  int move_idx = 0;
+  Move tried_k0;
+  Move tried_k1;
+  bool skip_quiets = false;
+
+  const auto next_move = [&]() -> Move {
+    while (true) {
+      switch (stage) {
+        case kStageTt:
+          stage = kStageGenTacticals;
+          if (!tt_move.IsNone() && movegen::IsPseudoLegal(pos_, tt_move) &&
+              movegen::IsMoveLegalNotInCheck(pos_, tt_move, pins)) {
+            return tt_move;
+          }
+          break;
+
+        case kStageGenTacticals:
+          node.moves.Clear();
+          movegen::GeneratePseudoLegalCaptures(pos_, node.moves);
+          ScoreTacticals(ply);
+          move_idx = 0;
+          stage = kStageTacticals;
+          break;
+
+        case kStageTacticals:
+          while (move_idx < node.moves.Size()) {
+            const Move m = PickMove(ply, move_idx++);
+            if (m == tt_move) continue;
+            if (movegen::IsMoveLegalNotInCheck(pos_, m, pins)) return m;
+          }
+          stage = kStageKiller0;
+          break;
+
+        case kStageKiller0: {
+          if (skip_quiets) {
+            stage = kStageDone;
+            return Move::None();
+          }
+          stage = kStageKiller1;
+          const Move k0 = node.killers[0];
+          if (!k0.IsNone() && k0 != tt_move && movegen::IsPseudoLegal(pos_, k0) &&
+              IsQuiet(pos_, k0) && movegen::IsMoveLegalNotInCheck(pos_, k0, pins)) {
+            tried_k0 = k0;
+            return k0;
+          }
+          break;
+        }
+
+        case kStageKiller1: {
+          if (skip_quiets) {
+            stage = kStageDone;
+            return Move::None();
+          }
+          stage = kStageGenQuiets;
+          const Move k1 = node.killers[1];
+          if (!k1.IsNone() && k1 != tt_move && k1 != tried_k0 && movegen::IsPseudoLegal(pos_, k1) &&
+              IsQuiet(pos_, k1) && movegen::IsMoveLegalNotInCheck(pos_, k1, pins)) {
+            tried_k1 = k1;
+            return k1;
+          }
+          break;
+        }
+
+        case kStageGenQuiets:
+          if (skip_quiets) {
+            stage = kStageDone;
+            return Move::None();
+          }
+          node.moves.Clear();
+          movegen::GeneratePseudoLegalQuiets(pos_, node.moves);
+          ScoreQuiets(ply, us);
+          move_idx = 0;
+          stage = kStageQuiets;
+          break;
+
+        case kStageQuiets:
+          if (skip_quiets) {
+            stage = kStageDone;
+            return Move::None();
+          }
+          while (move_idx < node.moves.Size()) {
+            const Move m = PickMove(ply, move_idx++);
+            if (m == tt_move || m == tried_k0 || m == tried_k1) continue;
+            if (movegen::IsMoveLegalNotInCheck(pos_, m, pins)) return m;
+          }
+          stage = kStageDone;
+          break;
+
+        case kStageDone:
+          return Move::None();
+      }
+    }
+  };
+
+  while (true) {
+    const Move m = next_move();
+    if (m.IsNone()) break;
+
+    const int move_index = legal_moves++;
     const bool quiet = IsQuiet(pos_, m);
 
-    // Skipping moves is only safe once there is a score to fall back on. With
-    // none, a node that pruned everything would report -kInfinite and be read
-    // as a mate.
     if (prune_ok && best > -eval::kInfinite) {
       if (quiet) {
-        // Late move pruning: this far down a well ordered list, at this
-        // little depth, the remaining quiet moves are not the answer.
-        if (depth <= kLateMoveMaxDepth && quiets_tried >= kLateMoveCount[depth]) continue;
-
-        // Futility: nothing this move does to the material count can lift a
-        // static evaluation that far below alpha.
+        if (depth <= kLateMoveMaxDepth && quiets_tried >= kLateMoveCount[depth]) {
+          skip_quiets = true;
+          continue;
+        }
         if (depth <= kFutilityMaxDepth && static_eval + kFutilityMargin * depth <= alpha) {
+          skip_quiets = true;
           continue;
         }
       } else if (depth <= kSeePruningMaxDepth && !SeeGe(pos_, m, -kSeePruningMargin * depth)) {
-        // A capture that loses this much material needs a reason the search
-        // has not found in the first few moves.
         continue;
       }
     }
     if (quiet) ++quiets_tried;
 
-    pos_.DoMove(m);
+    DoMove(m);
 
     int score;
     const int child_depth = depth - 1;
-    if (i == 0) {
-      // The first move gets the full window. In a non-PV node that window is
-      // already one point wide, so this is the same zero-window search every
-      // other move gets.
+    if (move_index == 0) {
       score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true);
     } else {
-      // Late move reductions. A quiet move this far down the list is being
-      // searched to confirm it is not better than the ones before it, and a
-      // shallower search answers that most of the time. When it comes back
-      // above alpha the answer was not good enough and the move is searched
-      // again at full depth.
       int reduction = 0;
-      if (quiet && depth >= kLmrMinDepth && i >= kLmrMinMoveIndex) {
-        reduction = Reduction(depth, i);
+      if (quiet && depth >= kLmrMinDepth && move_index >= kLmrMinMoveIndex) {
+        reduction = Reduction(depth, move_index);
         if (pv_node) --reduction;
         reduction = std::clamp(reduction, 0, std::max(child_depth - 1, 0));
       }
@@ -522,9 +747,6 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       if (reduction > 0 && score > alpha) {
         score = -AlphaBeta(child_depth, -alpha - 1, -alpha, ply + 1, true);
       }
-      // A zero-window search only says which side of alpha the move is on. A
-      // PV node needs the number itself, and only from a move that landed
-      // inside the window.
       if (pv_node && score > alpha && score < beta) {
         score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true);
       }
@@ -544,8 +766,6 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
 
     if (score >= beta) {
       bound = Bound::kLower;
-      // Quiet moves that cause a cutoff are worth trying early elsewhere;
-      // captures are already ordered by what they win.
       if (quiet) {
         UpdateKillers(ply, m);
         UpdateHistory(us, m, depth);
@@ -553,6 +773,8 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       break;
     }
   }
+
+  if (legal_moves == 0) return -eval::kMate + ply;
 
   search_.tt_.Store(pos_.Key(), ply, depth, best, bound, best_move);
   return best;
@@ -572,8 +794,36 @@ void Search::Worker::Iterate(int max_depth) {
   // there to keep feeding the main thread until the main thread is done.
   const int last_depth = id_ == 0 ? max_depth : kMaxDepth;
 
+  int prev_score = 0;
+  bool have_prev_score = false;
+
   for (int depth = std::min(first_depth, last_depth); depth <= last_depth; ++depth) {
-    const int score = AlphaBeta(depth, -eval::kInfinite, eval::kInfinite, 0, true);
+    int score = 0;
+    if (depth >= 4 && have_prev_score && !IsMateScore(prev_score)) {
+      int delta = 35;
+      int alpha = std::max(-eval::kInfinite, prev_score - delta);
+      int beta = std::min(eval::kInfinite, prev_score + delta);
+      while (true) {
+        score = AlphaBeta(depth, alpha, beta, 0, true);
+        if (Stopped()) break;
+        if (score <= alpha) {
+          alpha = (delta >= 500) ? -eval::kInfinite : std::max(-eval::kInfinite, score - delta);
+          delta *= 2;
+        } else if (score >= beta) {
+          beta = (delta >= 500) ? eval::kInfinite : std::min(eval::kInfinite, score + delta);
+          delta *= 2;
+        } else {
+          break;
+        }
+      }
+    } else {
+      score = AlphaBeta(depth, -eval::kInfinite, eval::kInfinite, 0, true);
+    }
+
+    if (!Stopped()) {
+      prev_score = score;
+      have_prev_score = true;
+    }
 
     // Only the main thread reports. A helper's numbers are not wrong, they
     // just describe a search nobody asked for, and interleaving them would
@@ -585,6 +835,7 @@ void Search::Worker::Iterate(int max_depth) {
       // there is.
       const bool usable = !Stopped() || (result_.depth == 0 && pv_length_[0] > 0);
       if (usable) {
+        nodes_.store(local_nodes_, std::memory_order_relaxed);
         result_.score = score;
         result_.depth = depth;
         result_.seldepth = seldepth_;
@@ -609,29 +860,107 @@ void Search::Worker::Iterate(int max_depth) {
     }
   }
 
+  // Publish the final node count before returning so TotalNodes() is exact.
+  nodes_.store(local_nodes_, std::memory_order_relaxed);
+
   // The main thread finishing is what ends the search: the helpers exist to
   // feed its table, and there is nothing to do with what they find afterwards.
   if (id_ == 0) search_.Stop();
 }
 
-Search::Search() {
+struct Search::ThreadPool {
+  std::mutex mutex;
+  std::condition_variable cv_start;
+  std::condition_variable cv_done;
+  std::vector<std::thread> threads;
+  uint64_t generation = 0;
+  int max_depth = 0;
+  size_t active = 0;
+  bool quit = false;
+
+  void Start(std::vector<std::unique_ptr<Worker>>& workers) {
+    Stop();
+    if (workers.size() <= 1) return;
+    quit = false;
+    threads.reserve(workers.size() - 1);
+    for (size_t i = 1; i < workers.size(); ++i) {
+      Worker* w = workers[i].get();
+      threads.emplace_back([this, w] {
+        uint64_t seen = 0;
+        while (true) {
+          int depth = 0;
+          {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv_start.wait(lock, [this, seen] { return quit || generation != seen; });
+            if (quit) return;
+            seen = generation;
+            depth = max_depth;
+          }
+          w->Iterate(depth);
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (--active == 0) cv_done.notify_one();
+          }
+        }
+      });
+    }
+  }
+
+  void Dispatch(int depth) {
+    if (threads.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      max_depth = depth;
+      active = threads.size();
+      ++generation;
+    }
+    cv_start.notify_all();
+  }
+
+  void Wait() {
+    if (threads.empty()) return;
+    std::unique_lock<std::mutex> lock(mutex);
+    cv_done.wait(lock, [this] { return active == 0; });
+  }
+
+  void Stop() {
+    if (threads.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      quit = true;
+    }
+    cv_start.notify_all();
+    for (std::thread& t : threads) {
+      if (t.joinable()) t.join();
+    }
+    threads.clear();
+  }
+
+  ~ThreadPool() { Stop(); }
+};
+
+Search::Search() : pool_(std::make_unique<ThreadPool>()) {
   SetThreads(1);
 }
 
-Search::~Search() = default;
+Search::~Search() {
+  pool_.reset();
+}
 
 void Search::SetThreads(int count) {
   count = std::clamp(count, 1, kMaxThreads);
   if (static_cast<int>(workers_.size()) == count) return;
 
+  pool_->Stop();
   workers_.clear();
   for (int i = 0; i < count; ++i) {
     workers_.push_back(std::make_unique<Worker>(*this, i));
   }
+  pool_->Start(workers_);
 }
 
 void Search::NewGame() {
-  tt_.Clear();
+  tt_.Reset();
   for (std::unique_ptr<Worker>& worker : workers_) worker->NewGame();
   nnue::ClearCache();
 }
@@ -687,14 +1016,9 @@ SearchResult Search::Think(Position& pos, const SearchLimits& limits) {
 
   const int max_depth = limits.depth > 0 ? std::min(limits.depth, kMaxDepth) : kMaxDepth;
 
-  std::vector<std::thread> helpers;
-  helpers.reserve(workers_.size() - 1);
-  for (size_t i = 1; i < workers_.size(); ++i) {
-    helpers.emplace_back([this, i, max_depth] { workers_[i]->Iterate(max_depth); });
-  }
-
+  pool_->Dispatch(max_depth);
   workers_[0]->Iterate(max_depth);
-  for (std::thread& helper : helpers) helper.join();
+  pool_->Wait();
 
   result = workers_[0]->Result();
   result.nodes = TotalNodes();

@@ -117,6 +117,7 @@ class Search {
   // history and node count. Defined in the source file, because nothing
   // outside the search has any business with it.
   class Worker;
+  struct ThreadPool;
 
   int64_t ElapsedMs() const;
   int64_t TotalNodes() const;
@@ -125,6 +126,7 @@ class Search {
   TranspositionTable tt_;
   InfoSink info_sink_;
   std::vector<std::unique_ptr<Worker>> workers_;
+  std::unique_ptr<ThreadPool> pool_;
 
   // Shared by every worker for the length of one search, and written only
   // before the workers start.

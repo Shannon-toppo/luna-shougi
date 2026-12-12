@@ -3,6 +3,7 @@
 #include <fstream>
 #include <vector>
 
+#include "core/zobrist.hpp"
 #include "nnue/features.hpp"
 #include "nnue/simd.hpp"
 
@@ -61,53 +62,78 @@ BonaPiece Orient(Color perspective, BonaPiece bona) {
   return perspective == kBlack ? bona : InvertBona(bona);
 }
 
-void RefreshBoth(const Network& net, const Position& pos, Entry& entry) {
+void RefreshBoth(const Network& net, const Position& pos, Accumulator& acc) {
   const BonaList list = BuildBonaList(pos);
-  net.Refresh(entry.acc, kBlack, list, PerspectiveKing(pos, kBlack));
-  net.Refresh(entry.acc, kWhite, list, PerspectiveKing(pos, kWhite));
+  net.Refresh(acc, kBlack, list, PerspectiveKing(pos, kBlack));
+  net.Refresh(acc, kWhite, list, PerspectiveKing(pos, kWhite));
 }
 
-// Applies one move's delta to `acc`, which must hold the position before it.
-// `pos` is the position after, and is only read when the move was a king move
-// and a half has to be rebuilt — which the caller only allows for the last
-// move of a chain, where "after" really is `pos`.
-void ApplyDelta(const Network& net,
-                Accumulator& acc,
-                const Position::Undo& undo,
-                const Position& pos) {
+// Applies one move's delta from `src` directly into `dst` using single-pass
+// fused SIMD kernels wherever possible (avoiding both a 1KB copy and multiple
+// read-modify-write passes). `pos` is the position after, read only when a
+// king moved and a half must be rebuilt.
+void ApplyDeltaFrom(const Network& net,
+                    Accumulator& dst,
+                    const Accumulator& src,
+                    const Position::Undo& undo,
+                    const Position& pos) {
   const FeatureDelta delta = ComputeDelta(undo);
   for (int c = 0; c < kColorNb; ++c) {
     const Color perspective = static_cast<Color>(c);
     const Square king = PerspectiveKing(pos, perspective);
     if (delta.king_moved == c) {
-      net.Refresh(acc, perspective, BuildBonaList(pos), king);
+      net.Refresh(dst, perspective, BuildBonaList(pos), king);
       continue;
     }
-    int16_t* half = acc.half[perspective].data();
-    for (int i = 0; i < delta.removed_size; ++i) {
-      SubRow(half,
-             net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.removed[i]))),
-             kTransformedDim);
-    }
-    for (int i = 0; i < delta.added_size; ++i) {
-      AddRow(half,
-             net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.added[i]))),
-             kTransformedDim);
+    int16_t* dst_half = dst.half[perspective].data();
+    const int16_t* src_half = src.half[perspective].data();
+    if (delta.removed_size == 1 && delta.added_size == 1) {
+      const int16_t* sub0 =
+          net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.removed[0])));
+      const int16_t* add0 = net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.added[0])));
+      UpdateSubAdd(dst_half, src_half, sub0, add0, kTransformedDim);
+    } else if (delta.removed_size == 2 && delta.added_size == 2) {
+      const int16_t* sub0 =
+          net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.removed[0])));
+      const int16_t* sub1 =
+          net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.removed[1])));
+      const int16_t* add0 = net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.added[0])));
+      const int16_t* add1 = net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.added[1])));
+      UpdateSub2Add2(dst_half, src_half, sub0, sub1, add0, add1, kTransformedDim);
+    } else {
+      dst.half[perspective] = src.half[perspective];
+      for (int i = 0; i < delta.removed_size; ++i) {
+        SubRow(dst_half, net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.removed[i]))),
+               kTransformedDim);
+      }
+      for (int i = 0; i < delta.added_size; ++i) {
+        AddRow(dst_half, net.FeatureRow(FeatureIndex(king, Orient(perspective, delta.added[i]))),
+               kTransformedDim);
+      }
     }
   }
 }
 
-// The Zobrist key of the position `index` moves into the game, which is the
-// key stored against the move played from it.
+// Strip the side-to-move bit from a Zobrist key. Both perspectives sit inside
+// Accumulator, so a null move does not change the accumulator and must not
+// invalidate or overwrite the parent's cache slot.
+uint64_t AccKey(uint64_t key, Color side) {
+  return side == kWhite ? (key ^ zobrist::Keys().side) : key;
+}
+
+// The side-invariant key of the position `index` moves into the game.
 uint64_t KeyAt(const Position& pos, int index, int depth) {
-  return index == depth ? pos.Key() : pos.UndoAt(index).key;
+  if (index == depth) return AccKey(pos.Key(), pos.SideToMove());
+  const Position::Undo& u = pos.UndoAt(index);
+  return AccKey(u.key, ColorOf(u.moved));
 }
 
 // Where to start replaying from, or -1 for "rebuild".
 int FindChainStart(const Position& pos, const Cache& cache, int depth) {
   int start = -1;
   for (int j = depth - 1; j >= 0 && depth - j <= kMaxChain; --j) {
-    if (cache.entries[j].valid && cache.entries[j].key == pos.UndoAt(j).key) {
+    const Position::Undo& u = pos.UndoAt(j);
+    if (cache.entries[j].valid && cache.entries[j].key == AccKey(u.key, ColorOf(u.moved))) {
       start = j;
       break;
     }
@@ -174,16 +200,16 @@ int Evaluate(const Position& pos) {
   if (static_cast<int>(cache.entries.size()) <= depth) {
     cache.entries.resize(static_cast<size_t>(depth) + 1);
   }
-  if (!(cache.entries[depth].valid && cache.entries[depth].key == pos.Key())) {
+  const uint64_t cur_key = AccKey(pos.Key(), pos.SideToMove());
+  if (!(cache.entries[depth].valid && cache.entries[depth].key == cur_key)) {
     const int start = FindChainStart(pos, cache, depth);
     if (start < 0) {
-      RefreshBoth(net, pos, cache.entries[depth]);
-      cache.entries[depth].key = pos.Key();
+      RefreshBoth(net, pos, cache.entries[depth].acc);
+      cache.entries[depth].key = cur_key;
       cache.entries[depth].valid = true;
     } else {
       for (int i = start; i < depth; ++i) {
-        cache.entries[i + 1].acc = cache.entries[i].acc;
-        ApplyDelta(net, cache.entries[i + 1].acc, pos.UndoAt(i), pos);
+        ApplyDeltaFrom(net, cache.entries[i + 1].acc, cache.entries[i].acc, pos.UndoAt(i), pos);
         cache.entries[i + 1].key = KeyAt(pos, i + 1, depth);
         cache.entries[i + 1].valid = true;
       }
@@ -191,6 +217,49 @@ int Evaluate(const Position& pos) {
   }
 
   return net.Propagate(cache.entries[depth].acc, pos.SideToMove());
+}
+
+void EvalState::Reset(const Position& root) {
+  root_undo_depth_ = root.UndoableMoves();
+  slots_[0].computed = false;
+}
+
+int EvalState::Evaluate(const Position& pos) {
+  const int depth = pos.UndoableMoves();
+  const int idx = depth - root_undo_depth_;
+  if (idx < 0 || idx >= kMaxSlots) return nnue::Evaluate(pos);
+
+  const Network& net = TheNetwork();
+  if (!slots_[static_cast<size_t>(idx)].computed) {
+    int start = -1;
+    for (int j = idx - 1; j >= 0 && idx - j <= kMaxChain; --j) {
+      if (slots_[static_cast<size_t>(j)].computed) {
+        start = j;
+        break;
+      }
+    }
+    if (start >= 0) {
+      for (int k = start; k < idx; ++k) {
+        if (TypeOf(pos.UndoAt(root_undo_depth_ + k).moved) == kKing) {
+          start = (start == idx - 1) ? start : -1;
+          break;
+        }
+      }
+    }
+
+    if (start < 0) {
+      RefreshBoth(net, pos, slots_[static_cast<size_t>(idx)].acc);
+      slots_[static_cast<size_t>(idx)].computed = true;
+    } else {
+      for (int k = start; k < idx; ++k) {
+        ApplyDeltaFrom(net, slots_[static_cast<size_t>(k + 1)].acc,
+                       slots_[static_cast<size_t>(k)].acc, pos.UndoAt(root_undo_depth_ + k), pos);
+        slots_[static_cast<size_t>(k + 1)].computed = true;
+      }
+    }
+  }
+
+  return net.Propagate(slots_[static_cast<size_t>(idx)].acc, pos.SideToMove());
 }
 
 }  // namespace luna::nnue

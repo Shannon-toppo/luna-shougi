@@ -305,3 +305,32 @@ TEST_CASE("capture generation leaves the position untouched", "[movegen][capture
   REQUIRE(pos.ToSfen() == before);
   REQUIRE(pos.Key() == key);
 }
+
+TEST_CASE("IsPseudoLegal and IsLegal agree with GenerateLegal across all 16-bit raw moves",
+          "[movegen]") {
+  const char* sfens[] = {
+      luna::kStartSfen,
+      "l6nl/5+P1gk/2np1S3/p1p4Pp/3P2Sp1/1PPb2P1P/P5GS1/R8/LN4bKL w RGgsn5p 1",
+      "7lk/9/8S/9/9/9/9/7L1/8K b LP 1",
+      "4k4/9/9/4r4/4P4/9/9/9/4K4 b - 1",
+  };
+  for (const char* sfen : sfens) {
+    Position pos = FromSfen(sfen);
+    const MoveList legal = luna::movegen::GenerateLegal(pos);
+    MoveList pseudo_all, pseudo_cap, pseudo_quiet;
+    luna::movegen::GeneratePseudoLegal(pos, pseudo_all);
+    luna::movegen::GeneratePseudoLegalCaptures(pos, pseudo_cap);
+    luna::movegen::GeneratePseudoLegalQuiets(pos, pseudo_quiet);
+
+    INFO("sfen: " << sfen);
+    REQUIRE(pseudo_cap.Size() + pseudo_quiet.Size() == pseudo_all.Size());
+    for (const Move m : pseudo_all) {
+      REQUIRE(luna::movegen::IsPseudoLegal(pos, m));
+      REQUIRE((pseudo_cap.Contains(m) != pseudo_quiet.Contains(m)));
+    }
+    for (uint32_t raw = 0; raw < 65536; ++raw) {
+      const Move m = Move::FromRaw(static_cast<uint16_t>(raw));
+      REQUIRE(luna::movegen::IsLegal(pos, m) == legal.Contains(m));
+    }
+  }
+}

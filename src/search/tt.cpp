@@ -42,68 +42,133 @@ constexpr std::memory_order kOrder = std::memory_order_relaxed;
 void TranspositionTable::Resize(size_t mb) {
   mb = std::clamp<size_t>(mb, 1, kMaxSizeMb);
 
-  size_t count = (mb * 1024 * 1024) / sizeof(uint64_t);
+  size_t total_entries = (mb * 1024 * 1024) / sizeof(uint64_t);
+  size_t cluster_count = std::max<size_t>(1, total_entries / kClusterSize);
   size_t power_of_two = 1;
-  while (power_of_two * 2 <= count) power_of_two *= 2;
-  count = power_of_two;
+  while (power_of_two * 2 <= cluster_count) power_of_two *= 2;
+  cluster_count = power_of_two;
 
-  entries_ = std::vector<std::atomic<uint64_t>>(count);
-  mask_ = count - 1;
+  clusters_ = std::vector<Cluster>(cluster_count);
+  mask_ = cluster_count - 1;
   generation_ = 0;
+  clear_gen_ = 0;
   Clear();
 }
 
 void TranspositionTable::Clear() {
-  for (std::atomic<uint64_t>& entry : entries_) entry.store(0, kOrder);
+  for (Cluster& cluster : clusters_) {
+    for (std::atomic<uint64_t>& entry : cluster.entries) entry.store(0, kOrder);
+  }
   generation_ = 0;
+  clear_gen_ = 0;
+}
+
+void TranspositionTable::Reset() {
+  if (generation_ >= static_cast<uint8_t>(256 - kGenerationStep)) {
+    Clear();
+    return;
+  }
+  generation_ = static_cast<uint8_t>(generation_ + kGenerationStep);
+  clear_gen_ = generation_;
 }
 
 void TranspositionTable::NewSearch() {
+  if (clear_gen_ != 0 && generation_ >= static_cast<uint8_t>(256 - kGenerationStep)) {
+    Clear();
+    return;
+  }
   generation_ = static_cast<uint8_t>(generation_ + kGenerationStep);
 }
 
 bool TranspositionTable::Probe(uint64_t key, int ply, TtProbe& out) const {
-  const uint64_t entry = entries_[key & mask_].load(kOrder);
-  if (BoundOf(entry) == Bound::kNone || TagOf(entry) != TagFor(key)) return false;
+  const Cluster& cluster = clusters_[key & mask_];
+  const uint16_t tag = TagFor(key);
 
-  out.value = FromStorage(ValueOf(entry), ply);
-  out.depth = DepthOf(entry);
-  out.move = Move::FromRaw(MoveOf(entry));
-  out.bound = BoundOf(entry);
-  return true;
+  for (size_t i = 0; i < kClusterSize; ++i) {
+    const uint64_t entry = cluster.entries[i].load(kOrder);
+    if (BoundOf(entry) != Bound::kNone && GenerationOf(entry) >= clear_gen_ &&
+        TagOf(entry) == tag) {
+      out.value = FromStorage(ValueOf(entry), ply);
+      out.depth = DepthOf(entry);
+      out.move = Move::FromRaw(MoveOf(entry));
+      out.bound = BoundOf(entry);
+      return true;
+    }
+  }
+  return false;
 }
 
 void TranspositionTable::Store(uint64_t key, int ply, int depth, int value, Bound bound,
                                Move move) {
-  std::atomic<uint64_t>& slot = entries_[key & mask_];
-  const uint64_t entry = slot.load(kOrder);
+  Cluster& cluster = clusters_[key & mask_];
   const uint16_t tag = TagFor(key);
-  const bool same = TagOf(entry) == tag && BoundOf(entry) != Bound::kNone;
+  const int clamped_depth = std::clamp(depth, 0, 255);
 
-  // Refresh our own entry unconditionally, take over slots left by an earlier
-  // search, and otherwise only displace a shallower result from this search.
-  const bool replace = same || BoundOf(entry) == Bound::kNone ||
-                       GenerationOf(entry) != generation_ ||
-                       depth >= static_cast<int>(DepthOf(entry));
-  if (!replace) return;
+  size_t replace_idx = 0;
+  int replace_score = 1 << 30;
+  uint64_t replace_entry = 0;
+  bool found_empty = false;
 
-  // A cutoff can come from a node whose best move was never established; keep
-  // the previous move for this position rather than storing nothing.
-  if (move.IsNone() && same) move = Move::FromRaw(MoveOf(entry));
+  for (size_t i = 0; i < kClusterSize; ++i) {
+    const uint64_t entry = cluster.entries[i].load(kOrder);
+    const bool valid = BoundOf(entry) != Bound::kNone && GenerationOf(entry) >= clear_gen_;
 
-  slot.store(Pack(tag, move.Raw(), ToStorage(value, ply),
-                  static_cast<uint8_t>(std::clamp(depth, 0, 255)),
-                  static_cast<uint8_t>(generation_ | static_cast<uint8_t>(bound))),
-             kOrder);
+    if (valid && TagOf(entry) == tag) {
+      // Refresh our own entry; preserve the previous best move if this cutoff
+      // did not establish a new one.
+      if (move.IsNone()) move = Move::FromRaw(MoveOf(entry));
+      // Avoid overwriting a deeper exact/bound result from the same search with
+      // a much shallower quiescence entry unless the new depth is at least as
+      // deep or the previous entry is from an earlier search.
+      if (GenerationOf(entry) == generation_ && clamped_depth < static_cast<int>(DepthOf(entry)) &&
+          bound != Bound::kExact) {
+        return;
+      }
+      cluster.entries[i].store(
+          Pack(tag, move.Raw(), ToStorage(value, ply), static_cast<uint8_t>(clamped_depth),
+               static_cast<uint8_t>(generation_ | static_cast<uint8_t>(bound))),
+          kOrder);
+      return;
+    }
+
+    if (!valid && !found_empty) {
+      replace_idx = i;
+      replace_entry = entry;
+      found_empty = true;
+      continue;
+    }
+
+    if (!found_empty) {
+      // Prefer evicting entries from earlier searches over the current search,
+      // and among those with the same recency, evict the shallowest entry.
+      const bool stale = GenerationOf(entry) != generation_;
+      const int score = static_cast<int>(DepthOf(entry)) + (stale ? 0 : 1024);
+      if (score < replace_score) {
+        replace_score = score;
+        replace_idx = i;
+        replace_entry = entry;
+      }
+    }
+  }
+
+  if (!found_empty && GenerationOf(replace_entry) == generation_ &&
+      clamped_depth < static_cast<int>(DepthOf(replace_entry))) {
+    return;
+  }
+
+  cluster.entries[replace_idx].store(
+      Pack(tag, move.Raw(), ToStorage(value, ply), static_cast<uint8_t>(clamped_depth),
+           static_cast<uint8_t>(generation_ | static_cast<uint8_t>(bound))),
+      kOrder);
 }
 
 int TranspositionTable::HashFull() const {
-  const size_t sample = std::min<size_t>(1000, entries_.size());
+  const size_t sample = std::min<size_t>(1000, EntryCount());
   if (sample == 0) return 0;
 
   size_t used = 0;
   for (size_t i = 0; i < sample; ++i) {
-    const uint64_t entry = entries_[i].load(kOrder);
+    const uint64_t entry = clusters_[i / kClusterSize].entries[i % kClusterSize].load(kOrder);
     if (BoundOf(entry) != Bound::kNone && GenerationOf(entry) == generation_) ++used;
   }
   return static_cast<int>(used * 1000 / sample);

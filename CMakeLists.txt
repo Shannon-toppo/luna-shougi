@@ -21,6 +21,7 @@ option(LUNA_BUILD_TESTS "Build unit tests" ON)
 # Turn this off to produce a binary for a pre-AVX2 machine; the scalar kernels
 # are always compiled in and the engine will simply evaluate more slowly.
 option(LUNA_ENABLE_AVX2 "Compile with AVX2 on x86-64" ON)
+option(LUNA_ENABLE_LTO "Enable link-time optimization (IPO) on Release builds" ON)
 
 # The width of the feature transformer, which src/nnue/network.hpp defaults to
 # 256. A network file records its own shape and the engine refuses one that
@@ -66,7 +67,16 @@ if(LUNA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
   if(MSVC)
     target_compile_options(luna_engine PUBLIC /arch:AVX2)
   else()
-    target_compile_options(luna_engine PUBLIC -mavx2)
+    target_compile_options(luna_engine PUBLIC -mavx2 -mbmi -mbmi2 -mpopcnt)
+  endif()
+endif()
+
+if(LUNA_ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT lto_supported OUTPUT lto_error)
+  if(lto_supported)
+    set_target_properties(luna_engine luna-shougi luna-match luna-datagen
+      PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
   endif()
 endif()
 
