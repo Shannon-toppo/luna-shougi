@@ -71,15 +71,6 @@ if(LUNA_ENABLE_AVX2 AND CMAKE_SYSTEM_PROCESSOR MATCHES "(x86_64|AMD64|amd64)")
   endif()
 endif()
 
-if(LUNA_ENABLE_LTO)
-  include(CheckIPOSupported)
-  check_ipo_supported(RESULT lto_supported OUTPUT lto_error)
-  if(lto_supported)
-    set_target_properties(luna_engine luna-shougi luna-match luna-datagen
-      PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
-  endif()
-endif()
-
 add_executable(luna-shougi src/main.cpp)
 target_link_libraries(luna-shougi PRIVATE luna_engine)
 
@@ -113,4 +104,16 @@ target_link_libraries(luna-datagen PRIVATE luna_datagen)
 if(LUNA_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(LUNA_ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT lto_supported OUTPUT lto_error)
+  if(lto_supported)
+    set_target_properties(luna_engine luna_match luna_datagen luna-shougi luna-match luna-datagen
+      PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    if(LUNA_BUILD_TESTS)
+      set_target_properties(luna_tests PROPERTIES INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+    endif()
+  endif()
 endif()

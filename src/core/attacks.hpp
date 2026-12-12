@@ -87,14 +87,13 @@ struct AttackTables {
   std::array<std::array<SquareList, kSquareNb>, kColorNb> knight{};
   std::array<std::array<uint8_t, kPieceTypeNb>, kColorNb> step_dirs{};
   std::array<std::array<uint8_t, kPieceTypeNb>, kColorNb> slide_dirs{};
-  // Direction (0..7) from `from` toward `to` if aligned on a rank, file, or
-  // diagonal, or -1 otherwise.
+  // Stored as (direction + 1) so zero-initialization means "not aligned"
+  // without needing an 81x81 constexpr fill pass.
   std::array<std::array<int8_t, kSquareNb>, kSquareNb> dir_between{};
 };
 
 constexpr AttackTables BuildAttackTables() {
   AttackTables t{};
-  for (auto& row : t.dir_between) row.fill(-1);
   for (Square sq = 0; sq < kSquareNb; ++sq) {
     for (int d = 0; d < kDirectionNb; ++d) {
       int column = ColumnOf(sq) + kDeltaColumn[d];
@@ -105,7 +104,7 @@ constexpr AttackTables BuildAttackTables() {
       while (OnBoard(column, rank)) {
         const Square target = FromColumnRank(column, rank);
         line.squares[line.size++] = static_cast<uint8_t>(target);
-        t.dir_between[sq][target] = static_cast<int8_t>(d);
+        t.dir_between[sq][target] = static_cast<int8_t>(d + 1);
         column += kDeltaColumn[d];
         rank += kDeltaRank[d];
       }
@@ -166,7 +165,7 @@ inline constexpr const SquareList& KnightAttacks(Color c, Square sq) {
 
 // Direction (0..7) from `from` toward `to` if aligned on a ray, or -1.
 inline constexpr int8_t DirectionBetween(Square from, Square to) {
-  return detail::kAttackTables.dir_between[from][to];
+  return static_cast<int8_t>(detail::kAttackTables.dir_between[from][to] - 1);
 }
 
 }  // namespace luna
