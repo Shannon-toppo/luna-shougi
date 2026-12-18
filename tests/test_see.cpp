@@ -107,8 +107,23 @@ TEST_CASE("SEE agrees with the sign of every capture in a real position", "[see]
     const int first = luna::See(pos, moves[i]);
     const int again = luna::See(pos, moves[i]);
     REQUIRE(first == again);
-    for (const int threshold : {-500, -100, 0, 1, 100, 500, 1000}) {
+    for (const int threshold : {-2000, -1000, -500, -100, 0, 1, 100, 500, 1000}) {
       REQUIRE(luna::SeeGe(pos, moves[i], threshold) == (first >= threshold));
     }
   }
+}
+
+TEST_CASE("SEE and SeeGe agree on negative thresholds for multi-swap quiet moves", "[see]") {
+  // Black silver moves quietly to 5e; white pawn on 5d takes it, black dragon
+  // on 5i could recapture the pawn, but white silver on 4d recaptures the
+  // dragon. True SEE is -CaptureValue(kSilver) = -1005, not -815.
+  luna::Position pos;
+  REQUIRE(pos.SetSfen("4k4/9/9/4ps3/9/4S4/9/9/4+R3K b - 1"));
+  const luna::Move m = luna::MoveFromUsi("5f5e");
+
+  const int expected = -luna::eval::CaptureValue(luna::kSilver);
+  REQUIRE(luna::See(pos, m) == expected);
+  REQUIRE(luna::SeeGe(pos, m, expected));
+  REQUIRE_FALSE(luna::SeeGe(pos, m, expected + 1));
+  REQUIRE_FALSE(luna::SeeGe(pos, m, -900));
 }

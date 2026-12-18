@@ -178,6 +178,10 @@ inline Bitboard Between(Square a, Square b) {
   return kTables.between[a][b];
 }
 
+inline Bitboard LanceRay(Color c, Square sq) {
+  return kTables.lance_ray[c][sq];
+}
+
 inline Bitboard RankAttacks(Square sq, Bitboard occ) {
   const int rank = sq / 9;
   const int col = sq - rank * 9;

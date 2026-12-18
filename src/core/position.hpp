@@ -82,6 +82,10 @@ class Position {
   bool IsKingAttacked(Color c) const;
   bool InCheck() const { return IsKingAttacked(side_); }
 
+  // True when playing pseudo-legal move `m` (from a position where the
+  // opponent is not already in check) gives check to the opponent's king.
+  bool GivesCheck(Move m) const;
+
   // True when this exact position (board, hands and side to move alike) has
   // already occurred among the moves played through DoMove. Only the moves
   // since the last capture or drop are examined, because those two make every

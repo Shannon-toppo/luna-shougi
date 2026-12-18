@@ -255,6 +255,53 @@ bool Position::IsKingAttacked(Color c) const {
   return IsSquareAttacked(king, Opponent(c));
 }
 
+bool Position::GivesCheck(Move m) const {
+  const Color us = side_;
+  const Color them = Opponent(us);
+  const Square eks = king_[them];
+  if (eks == kSquareNone) return false;
+
+  const Square to = m.To();
+  if (m.IsDrop()) {
+    const PieceType pt = m.DroppedType();
+    if (pt == kLance || pt == kBishop || pt == kRook) {
+      return bb::PieceAttacks(us, pt, to, Occupied()).Test(eks);
+    }
+    return bb::StepAttack(us, pt, to).Test(eks);
+  }
+
+  const Square from = m.From();
+  const PieceType moved_pt = TypeOf(board_[from]);
+  const PieceType placed_pt = m.IsPromotion() ? PromotedType(moved_pt) : moved_pt;
+  const Bitboard from_bb = bb::SquareBb(from);
+
+  // 1. Direct check by the moved (and possibly promoted) piece.
+  if (placed_pt == kLance || placed_pt == kBishop || placed_pt == kRook ||
+      placed_pt == kHorse || placed_pt == kDragon) {
+    if (bb::PieceAttacks(us, placed_pt, to, Occupied() ^ from_bb).Test(eks)) return true;
+  } else {
+    if (bb::StepAttack(us, placed_pt, to).Test(eks)) return true;
+  }
+
+  // 2. Discovered check uncovered by vacating `from`.
+  const int8_t dir = DirectionBetween(eks, from);
+  if (dir < 0 || DirectionBetween(eks, to) == dir) return false;
+
+  const Bitboard occ_after = (Occupied() ^ from_bb) | bb::SquareBb(to);
+  if ((dir & 1) != 0) {
+    return (bb::BishopAttacks(eks, occ_after) & AndNot(Bishops(us), from_bb)).Any();
+  }
+  if (dir == kEast || dir == kWest) {
+    return (bb::RankAttacks(eks, occ_after) & AndNot(Rooks(us), from_bb)).Any();
+  }
+  const Bitboard file_att = bb::FileAttacks(eks, occ_after);
+  if ((file_att & AndNot(Rooks(us), from_bb)).Any()) return true;
+  if (dir == (us == kBlack ? kSouth : kNorth)) {
+    return (file_att & bb::LanceRay(them, eks) & AndNot(Pieces(us, kLance), from_bb)).Any();
+  }
+  return false;
+}
+
 bool Position::IsRepetition() const {
   const int played = static_cast<int>(history_.size());
   for (int i = played - 1; i >= 0; --i) {

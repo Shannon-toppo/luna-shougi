@@ -280,3 +280,37 @@ TEST_CASE("a null move is invisible to the move history", "[position]") {
   REQUIRE(pos.ToSfen() == after_one_move);
   REQUIRE(pos.Key() == pos.ComputeKey());
 }
+
+TEST_CASE("GivesCheck matches DoMove plus InCheck across legal moves", "[position][attacks]") {
+  const std::array<const char*, 9> kSfens = {
+      luna::kStartSfen,
+      "ln1gkg1nl/2r2s1p1/pp1s1p2p/2p1PbPR1/3pp4/2P6/PP1P1P2P/1BS1KS3/LN1G1G1NL b Pp 29",
+      "ln1g3nl/1r1k1+B1g1/3p4p/1p3pP2/p3pr3/1PPP2S2/P2S1P2P/4KS3/LN1G1G2+p w Sbnl4p 70",
+      "+P2gk2n1/3sr1s1l/p1ppp1p2/1b5l1/1N1L1pN1p/2G4P1/P2S1PP1P/4R1S2/L2GKG2+p b Pbn3p 61",
+      // Discovered check by file rook, rank rook, diagonal bishop, and lance.
+      "4k4/9/4S4/4R4/9/9/9/9/4K4 b RBGSLNP 1",
+      "k2S2R2/9/9/9/9/9/9/9/8K b RBGSLNP 1",
+      "4k4/9/2S6/1B7/9/9/9/9/4K4 b RBGSLNP 1",
+      "4k4/9/4P4/4L4/9/9/9/9/4K4 b RBGSLNP 1",
+      // White discovered lance check from north and promotion checks.
+      "4l4/4p4/9/9/9/9/4K4/9/8k w rbgslnp 1",
+  };
+
+  for (const char* sfen : kSfens) {
+    Position pos = FromSfen(sfen);
+    const luna::MoveList moves = luna::movegen::GenerateLegal(pos);
+    for (int i = 0; i < moves.Size(); ++i) {
+      const luna::Move m = moves[i];
+      const bool predicted = pos.GivesCheck(m);
+      pos.DoMove(m);
+      const bool actual = pos.InCheck();
+      pos.UndoMove();
+      INFO("sfen=" << sfen << " move=" << luna::ToUsi(m));
+      REQUIRE(predicted == actual);
+    }
+  }
+
+  // Edge case: opponent has no king on the board.
+  Position no_king = FromSfen("9/9/9/9/9/9/9/9/4K4 b R 1");
+  REQUIRE_FALSE(no_king.GivesCheck(MoveFromUsi("R*5e")));
+}

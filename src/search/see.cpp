@@ -87,7 +87,6 @@ int See(const Position& pos, Move m) {
 
     ++depth;
     gain[depth] = eval::CaptureValue(occupant) - gain[depth - 1];
-    if (std::max(-gain[depth - 1], gain[depth]) < 0) break;
 
     occupant = attacker;
     occ ^= bb::SquareBb(from_sq);
@@ -109,25 +108,62 @@ int See(const Position& pos, Move m) {
 bool SeeGe(const Position& pos, Move m, int threshold) {
   const Square to = m.To();
   const Piece victim = pos.PieceOn(to);
-  int value = (victim == kNoPiece ? 0 : eval::CaptureValue(TypeOf(victim))) - threshold;
+  int swap = (victim == kNoPiece ? 0 : eval::CaptureValue(TypeOf(victim))) - threshold;
 
+  Bitboard occ = pos.Occupied();
   PieceType occupant;
   if (m.IsDrop()) {
     occupant = m.DroppedType();
   } else {
-    const PieceType mover = TypeOf(pos.PieceOn(m.From()));
+    const Square from = m.From();
+    const PieceType mover = TypeOf(pos.PieceOn(from));
     occupant = mover;
     if (m.IsPromotion()) {
-      value += eval::PromotionGain(mover);
+      swap += eval::PromotionGain(mover);
       occupant = PromotedType(mover);
     }
+    occ ^= bb::SquareBb(from);
   }
 
-  if (value < 0) return false;
+  if (swap < 0) return false;
   if (occupant == kKing) return true;
-  if (value - eval::CaptureValue(occupant) >= 0) return true;
+  swap = eval::CaptureValue(occupant) - swap;
+  if (swap <= 0) return true;
 
-  return See(pos, m) >= threshold;
+  Bitboard attackers =
+      (pos.AttackersTo(to, kBlack, occ) | pos.AttackersTo(to, kWhite, occ)) & occ;
+  const Bitboard rooks = pos.Pieces(kRook) | pos.Pieces(kDragon);
+  const Bitboard bishops = pos.Pieces(kBishop) | pos.Pieces(kHorse);
+  const Bitboard b_lances = pos.Pieces(kBlack, kLance);
+  const Bitboard w_lances = pos.Pieces(kWhite, kLance);
+
+  int res = 1;
+  Color side = Opponent(pos.SideToMove());
+  while (true) {
+    Square from_sq = kSquareNone;
+    const PieceType attacker = LeastValuableAttacker(pos, attackers, side, from_sq);
+    if (attacker == kNoPieceType) break;
+
+    if (attacker == kKing) {
+      if ((attackers & pos.Pieces(Opponent(side))).Any()) break;
+      res ^= 1;
+      break;
+    }
+
+    res ^= 1;
+    swap = eval::CaptureValue(attacker) - swap;
+    if (swap < res) break;
+
+    occ ^= bb::SquareBb(from_sq);
+    attackers |= (bb::RookAttacks(to, occ) & rooks) | (bb::BishopAttacks(to, occ) & bishops) |
+                 (bb::LanceAttacks(kWhite, to, occ) & b_lances) |
+                 (bb::LanceAttacks(kBlack, to, occ) & w_lances);
+    attackers &= occ;
+
+    side = Opponent(side);
+  }
+
+  return res != 0;
 }
 
 }  // namespace luna
