@@ -365,8 +365,10 @@ TEST_CASE("L1's scale comes from the file, not from the build", "[nnue]") {
   nnue::Network coarse;
   FillNetwork(coarse, 31337);
   nnue::Weights& c = coarse.Parameters();
-  // Halved first, so that the doubled copy still fits in int8.
-  for (size_t i = 0; i < c.l1_weight.size(); ++i) c.l1_weight.data()[i] /= 2;
+  // Scaled down so the doubled copy fits in int8 and L1/L2 stay out of full
+  // ClippedRelu saturation at wider feature transformers (e.g. 512).
+  for (size_t i = 0; i < c.l1_weight.size(); ++i) c.l1_weight.data()[i] /= 8;
+  for (size_t i = 0; i < c.l2_weight.size(); ++i) c.l2_weight.data()[i] /= 4;
 
   nnue::Network fine;
   FillNetwork(fine, 31337);
@@ -375,6 +377,7 @@ TEST_CASE("L1's scale comes from the file, not from the build", "[nnue]") {
     f.l1_weight.data()[i] = static_cast<int8_t>(c.l1_weight.data()[i] * 2);
   }
   for (size_t i = 0; i < f.l1_bias.size(); ++i) f.l1_bias.data()[i] = c.l1_bias.data()[i] * 2;
+  for (size_t i = 0; i < f.l2_weight.size(); ++i) f.l2_weight.data()[i] = c.l2_weight.data()[i];
   f.scale_generation = 1;
 
   const Position pos = PositionOf(kMiddlegameSfen);
