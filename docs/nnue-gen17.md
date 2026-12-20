@@ -4,7 +4,8 @@
 
 結論から書くと、**4 世代深探索純血統合 (`gen14 + gen15 + gen16 + gen17` = 7,783 万局面) + EMA 0.999 (`gen17-mix4gen-ema-s18750`) が、現行最強 `gen16-mix3gen-ema-s15625` に対して固定深さ 6 で +48.6 ± 21.1 Elo (LOS 100.0%)、時間制 200ms/手で +89.7 ± 34.4 Elo (241-140-19, 勝率 62.6%, LOS 100.0%) の圧勝**を達成した。
 
-- 新たな最強基準ネットとして **`nets/gen17-mix4gen-ema-s18750-g1.nnue`** を採用する。
+- 新たな最強基準ネットとして **`nets/gen17-mix4gen-ema-s18750-g1.nnue`** を採用した。
+- **同日追記 (6 節)**: 続けて `training/train.py` に **Cosine Annealing LR 減衰 (`--lr-schedule cosine --lr-min 1e-5`)** を実装し、同一データ・同一 `18,750 steps` で一変数対照検証したところ、**`gen17-mix4gen-cos18k-ema-s18750` が `gen17-mix4gen-ema-s18750` に対して固定深さ 6 で +49.3 ± 21.0 Elo (LOS 100.0%)、時間制 200ms/手で +56.1 ± 33.3 Elo (218-154-28, 勝率 58.0%, LOS 100.0%)** を記録 (`bench 10` も `247,528 nodes / 81 ms`, `-23.0%` 削減)。最強基準ネットを **`nets/gen17-mix4gen-cos18k-ema-s18750-g1.nnue`** へさらに更新する (`gen14-s6250` から累計 **+365.2 Elo**)。
 - `bench 10` (1T) のノード数も `394,312` -> **`321,583` (-18.4%)**、所要時間も `133 ms` -> **`110 ms` (-17.3%, 3 回中央値, 最速 3.01M nps)** へ大きく引き締まり、深い探索ほど優位が広がる (`+48.6` -> `+89.7 Elo`) 理想的な伸び方を示した。
 - これで `gen14-s6250` からの累計上積みは **+309.1 Elo** (`+138.0` -> `+81.4` -> `+89.7`)、手書き評価からの累計は **約 +661 Elo** (＋探索強化 `a6df3f7` `+213.6 Elo`) に到達した。
 
@@ -87,6 +88,58 @@ GPU 2 枚 (`cuda:0` RTX 4070 Ti / `cuda:1` RTX 3070) で、以下の 2 系統を
 4. **次の一手 (シード範囲管理: `gen18` は `--seed-base 2300000`〜)**:
    - **選択肢 1: 累積自己対局ループの継続 (`gen18` 生成 → 5 世代深探索純血 9,700 万局面 + EMA)**: まだ 1 回転あたり **+89.7 Elo** という極めて高い伸び率が維持されているため、`nets/gen17-mix4gen-ema-s18750-g1.nnue` を教師に `gen18` (`--depth 0 --nodes 50000`, `--seed-base 2300000`〜) を回して約 1 億局面級へ到達させるのが最も確実。
    - **選択肢 2: 約 7,783 万〜1 億局面での学習レシピ・アーキテクチャ刷新 (追加生成ゼロで即検証可能)**:
-     - **Cosine Annealing LR 減衰**（現在は step 18,750 でも LR `9.14e-4` のまま高止まりしており、終盤減衰でさらに収束精度を引き上げられる余地が大きい）
-     - **7,783 万局面での幅 512 再挑戦**（1,920 万局面では過学習で敗北したが、データ 4 倍 + EMA 下での再検証価値がある。ただし NPS 0.71x の壁を超える必要あり）
-     - **NNUE アーキテクチャ拡張 (出力バケット / SCReLU)** や **評価スケール変化に伴う探索パラメータ再チューニング**（`gen14` 比 +309 Elo 強くなったため、枝刈りマージン再最適化の余地が大きい）。
+     - **Cosine Annealing LR 減衰** -> **同日実施し +56.1 Elo 達成 (下記 6 節)**。
+     - **NNUE アーキテクチャ拡張 (出力バケット / SCReLU)** や **評価スケール変化に伴う探索パラメータ再チューニング** (`gen14` 比 +365 Elo 強くなったため、枝刈りマージン再最適化の余地が大きい)。
+
+---
+
+## 6. 追記: Cosine Annealing LR 減衰 (`--lr-schedule cosine --lr-min 1e-5`) でさらに +56.1 Elo
+
+同日 (`2026年12月20日`)、`training/train.py` に `--lr-schedule {step,cosine}` と `--lr-min` (既定 `1e-5`, `CosineAnnealingLR`) を追加し、7,783 万局面 (`gen14〜gen17`) で一変数対照実験を実施した。
+
+### 6.1 実験構成 (GPU 2 枚並列)
+
+| 実験 | run 名 | ステップ数 (エポック) | LR スケジュール | GPU / 所要時間 | 最終 holdout val loss |
+|---|---|---:|---|---|---:|
+| **C1** (1.97 ep 一変数対照) | `runs/gen17-mix4gen-cos18k` | 18,750 (1.97 ep) | cosine (`1e-3 -> 1e-5`) | `cuda:0` / 6m19s | `0.186080` (resid 441 / 747) |
+| **C2** (3.00 ep 長期 Cosine) | `runs/gen17-mix4gen-cos28k` | 28,500 (3.00 ep) | cosine (`1e-3 -> 1e-5`) | `cuda:1` / 10m15s | `0.180305` (resid 426 / 724) |
+
+```powershell
+# C1 (新標準レシピ)
+.\.venv\Scripts\python.exe -m training.train --run runs/gen17-mix4gen-cos18k `
+  --data data/gen14.bin data/gen15.bin data/gen16.bin data/gen17.bin `
+  --val-data data/holdout6.bin --steps 18750 --score-weight 0.3 --lambda-score 0.7 `
+  --lr-schedule cosine --lr-min 1e-5 --ema-decay 0.999 `
+  --save-every 6250 --keep-every 6250 --val-every 6250 --log-every 2000 --device cuda:0
+```
+
+### 6.2 量子化・一致検証・ドリフトゲート・`bench 10`
+
+全 5 ネットとも `--calibration data/gen14.bin data/gen15.bin data/gen16.bin data/gen17.bin` (4,096 局面) で scale generation 1 書き出し、`verify` 300/300 完全一致・探索木 6,000 局面 `drift` PASS。
+
+| 実験 | ネット | 補正前 -> 補正後 | `verify` | 探索木ドリフト (mean / sd / max) | ±20 ゲート | `bench 10` (1T) |
+|---|---|---|---|---|---|---|
+| **C1** | **`nets/gen17-mix4gen-cos18k-ema-s18750-g1.nnue`** | **-28.0 -> +0.0** | **300/300** | **mean +6.0 / sd 32.7 / max 146** | **PASS** | **`247,528` / `81 ms` *(3回中央値, 3.06M nps)*** |
+| C1 | `nets/gen17-mix4gen-cos18k-s18750-g1.nnue` *(非EMA)* | -33.7 -> -0.0 | 300/300 | mean +9.7 / sd 35.8 / max 200 | PASS | - |
+| C2 | `nets/gen17-mix4gen-cos28k-ema-s19000-g1.nnue` | +133.2 -> +0.0 | 300/300 | mean -6.8 / sd 31.9 / max 168 | PASS | - |
+| C2 | `nets/gen17-mix4gen-cos28k-ema-s28500-g1.nnue` | +120.9 -> -0.0 | 300/300 | mean -12.9 / sd 34.2 / max 195 | PASS | - |
+| C2 | `nets/gen17-mix4gen-cos28k-s28500-g1.nnue` *(非EMA)* | +69.7 -> -0.0 | 300/300 | mean -2.7 / sd 40.1 / max 170 | PASS | `260,872` / `85 ms` |
+
+### 6.3 対局測定 (`luna-match`)
+
+| 対戦カード | 検証軸 | 条件 | W - L - D | 勝率 | Elo (95%) | LOS | 所要時間 |
+|---|---|---|---:|---:|---:|---:|---:|
+| `cos18k-ema-s18750` vs `gen17-mix4gen-ema-s18750` | **Cosine LR 単独** | 固定深さ 6・1,000 局 (seed 1) | 538 - 397 - 65 | 57.1% | **+49.3 ± 21.0** | **100.0%** | 1m49s |
+| `cos18k-noema-s18750` vs `cos18k-ema-s18750` | Cosine 下の EMA 有無 | 固定深さ 6・1,000 局 (seed 1) | 456 - 447 - 97 | 50.4% | +3.1 ± 20.5 | 61.8% | 1m49s |
+| `cos28k-s28500` vs `cos18k-ema-s18750` | 3.00 ep vs 1.97 ep | 固定深さ 6・1,000 局 (seed 1) | 462 - 468 - 70 | 49.7% | -2.1 ± 20.8 | 42.2% | 1m18s |
+| **`cos18k-ema-s18750` vs `gen17-mix4gen-ema-s18750`** | **新基準採用判定 (実戦)** | **200ms/手・400 局 (seed 1, 8並列)** | **218 - 154 - 28** | **58.0%** | **+56.1 ± 33.3** | **100.0%** | **15m45s** |
+
+### 6.4 考察と確立された最新標準レシピ
+
+1. **完全一変数対照での純粋 +56.1 Elo**:
+   - `cos18k-ema-s18750` (`mean +6.0`) と `gen17-mix4gen-ema-s18750` (`mean +6.1`) の定数ずれ差はわずか **`0.1 点` (≒ 0.18 Elo)**。固定深さ 6 `+49.3 Elo`・時間制 200ms/手 `+56.1 Elo`・`bench 10` ノード `-23.0%` / 時間 `-27.0%` (`81 ms`, `3.06M nps`) のすべてが純粋な Cosine LR 減衰の効果である。
+2. **Cosine LR による過学習耐性と EMA の関係**:
+   - StepLR では 2.0 ep -> 2.3 ep で `-37.0 Elo` 急落していたが、Cosine LR では 3.00 ep (`cos28k-s28500`) でも 1.97 ep (`cos18k-ema-s18750`) と完全互角 (`-2.1 ± 20.8 Elo`) を維持した。計算効率から **約 2.0 エポック + `--lr-schedule cosine --lr-min 1e-5 --ema-decay 0.999`** を新標準レシピとする (EMA は量子化 max ドリフト `200 -> 146` の平滑化に寄与)。
+3. **基準点の鎖の更新 (時間制 200ms/手)**:
+   - 手書き -> `gen10` (+170.6) -> `gen11` (+62.3) -> `gen12` (+85.0) -> `gen14` (+34.4) -> `gen16-mix14` (+138.0) -> `gen16-mix3gen-ema` (+81.4) -> `gen17-mix4gen-ema` (+89.7) -> **`gen17-mix4gen-cos18k-ema-s18750` (+56.1 ± 33.3, LOS 100.0%)**。
+   - 現行最強の基準ネットを **`nets/gen17-mix4gen-cos18k-ema-s18750-g1.nnue`** へ更新する。

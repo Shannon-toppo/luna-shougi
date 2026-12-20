@@ -42,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "or the recipe changes")
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr-schedule", choices=("step", "cosine"), default="step",
+                        help="learning rate schedule: step (StepLR) or cosine (CosineAnnealingLR "
+                             "over --steps down to --lr-min)")
+    parser.add_argument("--lr-min", type=float, default=1e-5,
+                        help="final learning rate for --lr-schedule cosine")
     parser.add_argument("--lr-gamma", type=float, default=0.99,
                         help="learning rate decay applied every --lr-every steps")
     parser.add_argument("--lr-every", type=int, default=2000)
@@ -168,11 +173,15 @@ def main(argv: list[str]) -> int:
     dense = [value for name, value in net.named_parameters() if name != "ft.weight"]
     optimizer = torch.optim.Adam(dense, lr=args.lr)
     sparse_optimizer = torch.optim.SparseAdam([net.ft.weight], lr=args.lr)
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.lr_every,
-                                                gamma=args.lr_gamma)
-    sparse_scheduler = torch.optim.lr_scheduler.StepLR(sparse_optimizer,
-                                                       step_size=args.lr_every,
-                                                       gamma=args.lr_gamma)
+    def make_scheduler(opt: torch.optim.Optimizer):
+        if args.lr_schedule == "cosine":
+            return torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt, T_max=max(1, args.steps), eta_min=args.lr_min
+            )
+        return torch.optim.lr_scheduler.StepLR(opt, step_size=args.lr_every, gamma=args.lr_gamma)
+
+    scheduler = make_scheduler(optimizer)
+    sparse_scheduler = make_scheduler(sparse_optimizer)
     loader = dataset.StreamingLoader(
         args.data,
         batch_size=args.batch_size,
