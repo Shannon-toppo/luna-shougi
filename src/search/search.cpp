@@ -37,6 +37,58 @@ constexpr int kContSliceSize = kContPieceTypeNb * kSquareNb;  // 810
 constexpr int kContSliceNb = 2 * kContSliceSize;              // 1620
 constexpr std::array<int16_t, kContSliceSize> kZeroContSlice{};
 
+// Static evaluation correction history: learns online systematic residuals of
+// the NNUE evaluation conditioned on pawn+king structure, hands, major piece
+// placement, and the opponent's previous move.
+constexpr int kCorrTableSize = 16384;
+constexpr int kCorrTableMask = kCorrTableSize - 1;
+constexpr int kCorrMax = 16384;
+constexpr int kCorrGrain = 64;
+constexpr int kCorrDivisor = 6 * kCorrGrain;  // 384
+constexpr int kCorrClamp = 400;
+
+inline uint64_t Mix64(uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  return x;
+}
+
+inline size_t PawnKingCorrIndex(const Position& pos) {
+  const Bitboard bp = pos.Pieces(kBlack, kPawn);
+  const Bitboard wp = pos.Pieces(kWhite, kPawn);
+  const uint64_t kings = static_cast<uint64_t>(pos.KingSquare(kBlack)) |
+                         (static_cast<uint64_t>(pos.KingSquare(kWhite)) << 8);
+  const uint64_t h = Mix64(bp.lo ^ (bp.hi << 17) ^ (kings << 37)) ^
+                     Mix64(wp.lo ^ (wp.hi << 23) ^ 0x9e3779b97f4a7c15ULL);
+  return static_cast<size_t>(h & kCorrTableMask);
+}
+
+inline size_t HandCorrIndex(const Position& pos) {
+  uint64_t hb = 0;
+  uint64_t hw = 0;
+  int shift = 0;
+  for (const PieceType pt : kHandTypes) {
+    hb |= static_cast<uint64_t>(pos.HandCount(kBlack, pt)) << shift;
+    hw |= static_cast<uint64_t>(pos.HandCount(kWhite, pt)) << shift;
+    shift += 5;
+  }
+  const uint64_t h = Mix64(hb ^ (hw << 35)) ^ Mix64(hw ^ 0xd6e8feb86659fd93ULL);
+  return static_cast<size_t>(h & kCorrTableMask);
+}
+
+inline size_t MajorCorrIndex(const Position& pos) {
+  const Bitboard br = pos.Rooks(kBlack);
+  const Bitboard wr = pos.Rooks(kWhite);
+  const Bitboard bb = pos.Bishops(kBlack);
+  const Bitboard wb = pos.Bishops(kWhite);
+  const uint64_t h = Mix64(br.lo ^ (br.hi << 19) ^ (bb.lo << 7) ^ (bb.hi << 41)) ^
+                     Mix64(wr.lo ^ (wr.hi << 29) ^ (wb.lo << 11) ^ (wb.hi << 43));
+  return static_cast<size_t>(h & kCorrTableMask);
+}
+
 // Capture history victim dimension: 0 = non-capture promotion, 1..7 = RawType, 8 = king guard.
 constexpr int kCaptureVictimNb = 9;
 
@@ -197,12 +249,20 @@ class Search::Worker {
     history_.assign(static_cast<size_t>(kColorNb) * kHistoryOriginNb * kSquareNb, 0);
     capture_history_.assign(kCaptureHistorySize, 0);
     cont_history_.assign(static_cast<size_t>(kContSliceNb) * kContSliceSize, 0);
+    pawn_corr_.assign(static_cast<size_t>(kColorNb) * kCorrTableSize, 0);
+    hand_corr_.assign(static_cast<size_t>(kColorNb) * kCorrTableSize, 0);
+    major_corr_.assign(static_cast<size_t>(kColorNb) * kCorrTableSize, 0);
+    cont_corr_.assign(static_cast<size_t>(kColorNb) * kContSliceSize, 0);
   }
 
   void NewGame() {
     if (history_dirty_) {
       std::fill(history_.begin(), history_.end(), int16_t{0});
       std::fill(capture_history_.begin(), capture_history_.end(), int16_t{0});
+      std::fill(pawn_corr_.begin(), pawn_corr_.end(), int16_t{0});
+      std::fill(hand_corr_.begin(), hand_corr_.end(), int16_t{0});
+      std::fill(major_corr_.begin(), major_corr_.end(), int16_t{0});
+      std::fill(cont_corr_.begin(), cont_corr_.end(), int16_t{0});
       for (auto& c : countermoves_) {
         for (auto& pt : c) pt.fill(Move::None());
       }
@@ -298,6 +358,8 @@ class Search::Worker {
   int16_t& HistoryOf(Color us, Move m);
   int HistoryScore(Color us, Move m) const;
   void UpdatePv(int ply, Move m);
+  int EvalCorrection(Color us, int ply) const;
+  void UpdateEvalCorrection(Color us, int ply, int depth, int diff);
 
   int Evaluate(eval::dump::Site site, int ply) {
     const int score =
@@ -325,6 +387,10 @@ class Search::Worker {
   std::vector<int16_t> history_;
   std::vector<int16_t> capture_history_;
   std::vector<int16_t> cont_history_;
+  std::vector<int16_t> pawn_corr_;
+  std::vector<int16_t> hand_corr_;
+  std::vector<int16_t> major_corr_;
+  std::vector<int16_t> cont_corr_;
   std::array<uint16_t, kContSliceNb> cont_gen_{};
   uint16_t cont_gen_id_ = 1;
   bool history_dirty_ = false;
@@ -520,6 +586,45 @@ void Search::Worker::UpdatePv(int ply, Move m) {
   pv_length_[ply] = tail + 1;
 }
 
+int Search::Worker::EvalCorrection(Color us, int ply) const {
+  const size_t base = static_cast<size_t>(us) * kCorrTableSize;
+  const int p = pawn_corr_[base + PawnKingCorrIndex(pos_)];
+  const int h = hand_corr_[base + HandCorrIndex(pos_)];
+  const int m = major_corr_[base + MajorCorrIndex(pos_)];
+  int c = 0;
+  if (ply > 0) {
+    const Node& prev = stack_[ply - 1];
+    if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
+      const size_t idx = static_cast<size_t>(us) * kContSliceSize +
+                         static_cast<size_t>(ContPieceIndex(prev.moved_pt)) * kSquareNb +
+                         RelSq(us, prev.moved_to);
+      c = cont_corr_[idx];
+    }
+  }
+  const int corr = (4 * p + 3 * h + 3 * m + 2 * c) / kCorrDivisor;
+  return std::clamp(corr, -kCorrClamp, kCorrClamp);
+}
+
+void Search::Worker::UpdateEvalCorrection(Color us, int ply, int depth, int diff) {
+  history_dirty_ = true;
+  const int clamped = std::clamp(diff, -kCorrClamp, kCorrClamp);
+  const int weight = std::min(depth + 1, 16);
+  const int bonus = (clamped * weight) / 8;
+  const size_t base = static_cast<size_t>(us) * kCorrTableSize;
+  ApplyGravity(pawn_corr_[base + PawnKingCorrIndex(pos_)], bonus, kCorrMax);
+  ApplyGravity(hand_corr_[base + HandCorrIndex(pos_)], bonus, kCorrMax);
+  ApplyGravity(major_corr_[base + MajorCorrIndex(pos_)], bonus, kCorrMax);
+  if (ply > 0) {
+    const Node& prev = stack_[ply - 1];
+    if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
+      const size_t idx = static_cast<size_t>(us) * kContSliceSize +
+                         static_cast<size_t>(ContPieceIndex(prev.moved_pt)) * kSquareNb +
+                         RelSq(us, prev.moved_to);
+      ApplyGravity(cont_corr_[idx], bonus, kCorrMax);
+    }
+  }
+}
+
 bool Search::Worker::ShouldStop() {
   if (Stopped()) return true;
 
@@ -577,7 +682,9 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply, bool in_check) {
   int best = -eval::kInfinite;
   int stand_pat = 0;
   if (!in_check) {
-    stand_pat = Evaluate(eval::dump::Site::kStandPat, ply);
+    stand_pat = std::clamp(Evaluate(eval::dump::Site::kStandPat, ply) +
+                               EvalCorrection(pos_.SideToMove(), ply),
+                           -kMateInMaxPly + 1, kMateInMaxPly - 1);
     best = stand_pat;
     if (tt_hit && !IsMateScore(probe.value)) {
       if (probe.bound == Bound::kExact ||
@@ -718,7 +825,9 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   node.static_eval = eval::kInfinite;
 
   if (!in_check) {
-    raw_eval = Evaluate(eval::dump::Site::kPrune, ply);
+    raw_eval = std::clamp(Evaluate(eval::dump::Site::kPrune, ply) +
+                              EvalCorrection(pos_.SideToMove(), ply),
+                          -kMateInMaxPly + 1, kMateInMaxPly - 1);
     node.static_eval = raw_eval;
     eval = raw_eval;
     if (tt_hit && !IsMateScore(probe.value)) {
@@ -734,6 +843,9 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       improving = raw_eval > stack_[ply - 4].static_eval;
     }
   }
+
+  // Clear child killers so sibling branches do not leak killers into subtrees.
+  if (ply + 1 < kMaxPly) stack_[ply + 1].killers.fill(Move::None());
 
   if (prune_ok) {
     // Reverse futility. Being this far above beta with this little depth left
@@ -756,18 +868,22 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     if (null_ok && depth >= kNullMoveMinDepth && eval >= beta) {
       const int eval_bonus = std::min((eval - beta) / kNullMoveEvalDivisor, kNullMoveMaxEvalBonus);
       const int reduction = kNullMoveBaseReduction + depth / kNullMoveDepthDivisor + eval_bonus;
-      node.moved_pt = kNoPieceType;
-      node.moved_to = kSquareNone;
-      pos_.DoNullMove();
-      search_.tt_.Prefetch(pos_.Key());
-      const int score =
-          -AlphaBeta(depth - reduction - 1, -beta, -beta + 1, ply + 1, false, !cut_node);
-      pos_.UndoNullMove();
-      if (Stopped()) return eval::kDraw;
-      if (score >= beta) {
-        // A mate score proved by giving the opponent a free move is not a
-        // mate; only the bound it establishes is worth anything.
-        return IsMateScore(score) ? beta : score;
+      const bool tt_skip_nmp = tt_hit && probe.bound == Bound::kUpper && probe.value < beta &&
+                               probe.depth >= depth - reduction - 1;
+      if (!tt_skip_nmp) {
+        node.moved_pt = kNoPieceType;
+        node.moved_to = kSquareNone;
+        pos_.DoNullMove();
+        search_.tt_.Prefetch(pos_.Key());
+        const int score =
+            -AlphaBeta(depth - reduction - 1, -beta, -beta + 1, ply + 1, false, !cut_node);
+        pos_.UndoNullMove();
+        if (Stopped()) return eval::kDraw;
+        if (score >= beta) {
+          // A mate score proved by giving the opponent a free move is not a
+          // mate; only the bound it establishes is worth anything.
+          return IsMateScore(score) ? beta : score;
+        }
       }
     }
   }
@@ -1148,6 +1264,16 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
 
   if (legal_moves == 0) return -eval::kMate + ply;
 
+  if (!in_check && !Stopped() && !IsMateScore(best) && raw_eval != eval::kInfinite &&
+      (best_move.IsNone() || IsQuiet(pos_, best_move))) {
+    const bool update_corr = bound == Bound::kExact ||
+                             (bound == Bound::kLower && best > raw_eval) ||
+                             (bound == Bound::kUpper && best < raw_eval);
+    if (update_corr) {
+      UpdateEvalCorrection(us, ply, depth, best - raw_eval);
+    }
+  }
+
   const Move store_move = bound == Bound::kUpper ? Move::None() : best_move;
   search_.tt_.Store(pos_.Key(), ply, depth, best, bound, store_move);
   return best;
@@ -1173,18 +1299,19 @@ void Search::Worker::Iterate(int max_depth) {
   for (int depth = std::min(first_depth, last_depth); depth <= last_depth; ++depth) {
     int score = 0;
     if (depth >= 4 && have_prev_score && !IsMateScore(prev_score)) {
-      int delta = 35;
+      int delta = 20;
       int alpha = std::max(-eval::kInfinite, prev_score - delta);
       int beta = std::min(eval::kInfinite, prev_score + delta);
       while (true) {
         score = AlphaBeta(depth, alpha, beta, 0, true, false);
         if (Stopped()) break;
         if (score <= alpha) {
+          if (alpha > -eval::kInfinite && beta < eval::kInfinite) beta = (alpha + beta) / 2;
           alpha = (delta >= 500) ? -eval::kInfinite : std::max(-eval::kInfinite, score - delta);
-          delta *= 2;
+          delta += delta / 2 + 10;
         } else if (score >= beta) {
           beta = (delta >= 500) ? eval::kInfinite : std::min(eval::kInfinite, score + delta);
-          delta *= 2;
+          delta += delta / 2 + 10;
         } else {
           break;
         }
