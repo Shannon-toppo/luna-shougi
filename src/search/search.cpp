@@ -192,6 +192,12 @@ constexpr int kHistoryPruningMargin = 4096;
 constexpr int kLmrMinDepth = 2;
 constexpr int kLmrHistoryDivisor = 12288;
 
+// Singular extensions: when the TT move stands well above every alternative
+// at reduced depth, extend it by one ply; if an alternative also beats beta
+// (multi-cut), cut off immediately.
+constexpr int kSingularMinDepth = 8;
+constexpr int kSingularMarginPerDepth = 4;
+
 // Reduction table, in plies, indexed by depth and move number. The shape is
 // the one every engine has converged on: logarithmic in both, so a deep node
 // reduces more than a shallow one and the tail of a long move list is cut
@@ -277,6 +283,7 @@ class Search::Worker {
       node.static_eval = eval::kInfinite;
       node.moved_pt = kNoPieceType;
       node.moved_to = kSquareNone;
+      node.excluded = Move::None();
     }
   }
 
@@ -288,6 +295,7 @@ class Search::Worker {
     nodes_.store(0, std::memory_order_relaxed);
     local_nodes_ = 0;
     seldepth_ = 0;
+    root_depth_ = 0;
     result_ = SearchResult{};
     result_.best = fallback;
 
@@ -298,6 +306,7 @@ class Search::Worker {
       node.static_eval = eval::kInfinite;
       node.moved_pt = kNoPieceType;
       node.moved_to = kSquareNone;
+      node.excluded = Move::None();
     }
     if (history_dirty_) {
       for (int16_t& entry : history_) entry = static_cast<int16_t>(entry / 2);
@@ -323,6 +332,7 @@ class Search::Worker {
     int static_eval = eval::kInfinite;
     PieceType moved_pt = kNoPieceType;
     Square moved_to = kSquareNone;
+    Move excluded;
   };
 
   struct ContSlices {
@@ -406,6 +416,7 @@ class Search::Worker {
   alignas(64) std::atomic<int64_t> nodes_{0};
   int64_t local_nodes_ = 0;
   int seldepth_ = 0;
+  int root_depth_ = 0;
   SearchResult result_;
 };
 
@@ -769,12 +780,13 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   // score of a PV node is used as a score, while the score of any other node
   // only has to be on the right side of a bound.
   const bool pv_node = beta - alpha > 1;
+  const Move excluded = stack_[ply].excluded;
 
   ++local_nodes_;
   pv_length_[ply] = 0;
   if (ShouldStop()) return eval::kDraw;
 
-  if (ply > 0) {
+  if (ply > 0 && excluded.IsNone()) {
     if (pos_.IsRepetition()) return eval::kDraw;
 
     // Mate distance pruning. A mate found here can be no shorter than `ply`
@@ -790,13 +802,13 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   // forced, so it is cheap to look one ply further. This also keeps the
   // quiescence search from ever being entered while in check at depth 0.
   const bool in_check = pos_.InCheck();
-  if (in_check && depth < kMaxDepth) ++depth;
+  if (in_check && excluded.IsNone() && depth < kMaxDepth) ++depth;
 
   if (depth <= 0) return Quiescence(alpha, beta, ply, false);
 
   TtProbe probe;
   Move tt_move;
-  const bool tt_hit = search_.tt_.Probe(pos_.Key(), ply, probe);
+  const bool tt_hit = excluded.IsNone() && search_.tt_.Probe(pos_.Key(), ply, probe);
   if (tt_hit) {
     tt_move = probe.move;
     // The stored bound only answers this window if it was proven at least as
@@ -811,7 +823,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
 
   // Internal Iterative Reductions: when a deep node has no TT move to anchor
   // move ordering, reduce by one ply so we populate the table cheaply first.
-  if (ply > 0 && depth >= 4 && tt_move.IsNone() && !in_check) --depth;
+  if (ply > 0 && depth >= 4 && tt_move.IsNone() && !in_check && excluded.IsNone()) --depth;
 
   // Compute raw static evaluation whenever not in check (including PV nodes)
   // so descendant nodes always have a valid baseline for `improving`.
@@ -847,7 +859,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   // Clear child killers so sibling branches do not leak killers into subtrees.
   if (ply + 1 < kMaxPly) stack_[ply + 1].killers.fill(Move::None());
 
-  if (prune_ok) {
+  if (prune_ok && excluded.IsNone()) {
     // Reverse futility. Being this far above beta with this little depth left
     // means the opponent cannot claw it back, so there is nothing to look at.
     const int rfp_margin =
@@ -1148,6 +1160,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   while (true) {
     const Move m = next_move();
     if (m.IsNone()) break;
+    if (m == excluded) continue;
 
     const int move_index = legal_moves++;
     const bool quiet = IsQuiet(pos_, m);
@@ -1194,13 +1207,43 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       if (tacticals_searched_count < 32) tacticals_searched[tacticals_searched_count++] = m;
     }
 
+    int extension = 0;
+    if (ply > 0 && m == tt_move && excluded.IsNone() && depth >= kSingularMinDepth && tt_hit &&
+        !IsMateScore(probe.value) &&
+        (probe.bound == Bound::kLower || probe.bound == Bound::kExact) &&
+        probe.depth >= depth - 3) {
+      const int singular_beta =
+          std::clamp(probe.value - kSingularMarginPerDepth * depth,
+                     -kMateInMaxPly + 1, kMateInMaxPly - 1);
+      const int singular_depth = (depth - 1) / 2;
+      const int saved_static_eval = node.static_eval;
+      const std::array<Move, 2> saved_killers = node.killers;
+      node.excluded = m;
+      const int singular_score =
+          AlphaBeta(singular_depth, singular_beta - 1, singular_beta, ply, false, cut_node);
+      node.excluded = Move::None();
+      node.static_eval = saved_static_eval;
+      node.killers = saved_killers;
+      pv_length_[ply] = 0;
+      if (ply + 1 < kMaxPly) stack_[ply + 1].killers.fill(Move::None());
+      if (Stopped()) return eval::kDraw;
+
+      if (singular_score < singular_beta) {
+        if (depth < kMaxDepth && ply < 2 * root_depth_) extension = 1;
+      } else if (singular_beta >= beta) {
+        return singular_beta;
+      } else if (probe.value >= beta) {
+        extension = -1;
+      }
+    }
+
     const PieceType raw_mover = m.IsDrop() ? m.DroppedType() : TypeOf(pos_.PieceOn(m.From()));
     node.moved_pt = m.IsPromotion() ? PromotedType(raw_mover) : raw_mover;
     node.moved_to = m.To();
     DoMove(m);
 
     int score;
-    const int child_depth = depth - 1;
+    const int child_depth = depth - 1 + extension;
     if (move_index == 0) {
       score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true, pv_node ? false : !cut_node);
     } else {
@@ -1262,10 +1305,10 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     }
   }
 
-  if (legal_moves == 0) return -eval::kMate + ply;
+  if (legal_moves == 0) return excluded.IsNone() ? (-eval::kMate + ply) : alpha;
 
-  if (!in_check && !Stopped() && !IsMateScore(best) && raw_eval != eval::kInfinite &&
-      (best_move.IsNone() || IsQuiet(pos_, best_move))) {
+  if (excluded.IsNone() && !in_check && !Stopped() && !IsMateScore(best) &&
+      raw_eval != eval::kInfinite && (best_move.IsNone() || IsQuiet(pos_, best_move))) {
     const bool update_corr = bound == Bound::kExact ||
                              (bound == Bound::kLower && best > raw_eval) ||
                              (bound == Bound::kUpper && best < raw_eval);
@@ -1274,8 +1317,10 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     }
   }
 
-  const Move store_move = bound == Bound::kUpper ? Move::None() : best_move;
-  search_.tt_.Store(pos_.Key(), ply, depth, best, bound, store_move);
+  if (excluded.IsNone()) {
+    const Move store_move = bound == Bound::kUpper ? Move::None() : best_move;
+    search_.tt_.Store(pos_.Key(), ply, depth, best, bound, store_move);
+  }
   return best;
 }
 
@@ -1297,6 +1342,7 @@ void Search::Worker::Iterate(int max_depth) {
   bool have_prev_score = false;
 
   for (int depth = std::min(first_depth, last_depth); depth <= last_depth; ++depth) {
+    root_depth_ = depth;
     int score = 0;
     if (depth >= 4 && have_prev_score && !IsMateScore(prev_score)) {
       int delta = 20;
