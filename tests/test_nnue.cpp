@@ -53,8 +53,9 @@ class Rng {
 // Weights that exercise the arithmetic without overflowing it: 38 features
 // plus a bias have to stay inside an int16 accumulator, and the int8 layers
 // have to stay inside what maddubs can hold.
-void FillNetwork(nnue::Network& network, uint64_t seed) {
-  nnue::Weights& w = network.Parameters();
+void FillNetwork(nnue::Network& network, uint64_t seed, int l1_out = nnue::kL1Out,
+                 int l2_out = nnue::kL2Out, uint32_t arch_flags = 0) {
+  nnue::Weights& w = network.Parameters(l1_out, l2_out, arch_flags);
   Rng rng(seed);
 
   for (size_t i = 0; i < w.ft_weight.size(); ++i) {
@@ -229,6 +230,28 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
     nnue::reference::ClippedRelu(in.data(), scalar_out.data(), kDim);
     REQUIRE(vector_out == scalar_out);
 
+    // Pairwise ClippedReLU multiplication matches scalar reference.
+    constexpr int kPairDim = kDim / 2;
+    std::vector<int16_t> in2(kDim);
+    for (int i = 0; i < kDim; ++i)
+      in2[static_cast<size_t>(i)] = static_cast<int16_t>(rng.Range(-300, 300));
+    std::vector<uint8_t> pw_v(kPairDim), pw_r(kPairDim);
+    nnue::PairwiseRelu(in.data(), pw_v.data(), kPairDim);
+    nnue::reference::PairwiseRelu(in.data(), pw_r.data(), kPairDim);
+    REQUIRE(pw_v == pw_r);
+
+    std::vector<uint8_t> pw_out_v(kDim), pw_out_r(kDim);
+    std::vector<uint16_t> pw_nnz_v(kDim / 4), pw_nnz_r(kDim / 4);
+    const int pw_n_v =
+        nnue::PairwiseReluWithNnz(in.data(), in2.data(), pw_out_v.data(), pw_nnz_v.data(), kDim);
+    const int pw_n_r = nnue::reference::PairwiseReluWithNnz(
+        in.data(), in2.data(), pw_out_r.data(), pw_nnz_r.data(), kDim);
+    REQUIRE(pw_out_v == pw_out_r);
+    REQUIRE(pw_n_v == pw_n_r);
+    for (int i = 0; i < pw_n_v; ++i) {
+      REQUIRE(pw_nnz_v[static_cast<size_t>(i)] == pw_nnz_r[static_cast<size_t>(i)]);
+    }
+
     std::vector<int32_t> in32(nnue::kL1Out);
     for (int i = 0; i < nnue::kL1Out; ++i)
       in32[static_cast<size_t>(i)] = rng.Range(-200000, 200000);
@@ -291,11 +314,39 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
           transposed.data(), biases.data(), out_r.data(), nnz_r.data(), n_r, a1_r.data(), shift);
       REQUIRE(a1_v == a1_r);
     }
+
+    // Also verify AffineSparse64Relu against both reference sparse and dense.
+    constexpr int kOut64 = 64;
+    std::vector<int8_t> w64(static_cast<size_t>(kIn) * kOut64);
+    std::vector<int8_t> t64(static_cast<size_t>(kIn) * kOut64);
+    std::vector<int32_t> b64(kOut64);
+    for (auto& w : w64) w = static_cast<int8_t>(rng.Range(-128, 127));
+    for (auto& b : b64) b = rng.Range(-100000, 100000);
+    for (int c = 0; c < kIn / 4; ++c) {
+      for (int o = 0; o < kOut64; ++o) {
+        for (int k = 0; k < 4; ++k) {
+          t64[(static_cast<size_t>(c) * kOut64 + o) * 4 + k] =
+              w64[static_cast<size_t>(o) * kIn + c * 4 + k];
+        }
+      }
+    }
+    std::vector<int32_t> dense64(kOut64);
+    nnue::reference::Affine(w64.data(), b64.data(), out_v.data(), dense64.data(), kIn, kOut64);
+    std::vector<uint8_t> a1_64_v(kOut64), a1_64_r(kOut64), a1_64_d(kOut64);
+    for (int shift : {6, 7}) {
+      nnue::AffineSparse64Relu(t64.data(), b64.data(), out_v.data(), nnz_v.data(), n_v,
+                               a1_64_v.data(), shift);
+      nnue::reference::AffineSparse64Relu(
+          t64.data(), b64.data(), out_r.data(), nnz_r.data(), n_r, a1_64_r.data(), shift);
+      nnue::reference::ClippedRelu32(dense64.data(), a1_64_d.data(), kOut64, shift);
+      REQUIRE(a1_64_v == a1_64_r);
+      REQUIRE(a1_64_v == a1_64_d);
+    }
   }
 
   SECTION("affine layers at every shape the network uses") {
-    const int shapes[][2] = {
-        {nnue::kL1In, nnue::kL1Out}, {nnue::kL2In, nnue::kL2Out}, {nnue::kL3In, 1}};
+    const int shapes[][2] = {{nnue::kL1In, 32}, {nnue::kL1In, 64}, {32, 32}, {32, 64},
+                             {64, 32},          {64, 64},          {32, 1},  {64, 1}};
     for (const auto& shape : shapes) {
       const int in_dim = shape[0];
       const int out_dim = shape[1];
@@ -351,6 +402,46 @@ TEST_CASE("a network survives a trip through the file format", "[nnue]") {
 
   const Position pos = PositionOf(kMiddlegameSfen);
   REQUIRE(ReferenceEval(written, pos) == ReferenceEval(read, pos));
+}
+
+TEST_CASE("wider hidden layer shapes round-trip and match dense propagation", "[nnue]") {
+  const Position pos = PositionOf(kMiddlegameSfen);
+  struct Config {
+    int l1_out;
+    int l2_out;
+    uint32_t flags;
+  };
+  const Config configs[] = {
+      {64, 32, 0},
+      {32, 64, 0},
+      {64, 64, 0},
+      {32, 64, nnue::kArchSkipL1},
+      {64, 32, nnue::kArchPairwiseFt},
+      {64, 32, nnue::kArchSkipL1 | nnue::kArchPairwiseFt},
+      {32, 32, nnue::kArchSkipL1 | nnue::kArchPairwiseFt},
+  };
+
+  for (const auto& cfg : configs) {
+    nnue::Network written;
+    FillNetwork(written, static_cast<uint64_t>(cfg.l1_out * 1000 + cfg.l2_out * 10 + cfg.flags),
+                cfg.l1_out, cfg.l2_out, cfg.flags);
+    written.Parameters(cfg.l1_out, cfg.l2_out, cfg.flags).scale_generation = 1;
+    // Dense path (sparse_ready_ == false) before WriteTo.
+    const int dense_score = ReferenceEval(written, pos);
+
+    std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(written.WriteTo(stream));
+
+    nnue::Network read;
+    std::string error;
+    REQUIRE(read.ReadFrom(stream, error));
+    REQUIRE(error.empty());
+    REQUIRE(read.L1Out() == cfg.l1_out);
+    REQUIRE(read.L2Out() == cfg.l2_out);
+    REQUIRE(read.ArchFlags() == cfg.flags);
+    // ReadFrom prepares sparse weights, so this cross-checks sparse vs dense.
+    REQUIRE(ReferenceEval(read, pos) == dense_score);
+  }
 }
 
 TEST_CASE("L1's scale comes from the file, not from the build", "[nnue]") {

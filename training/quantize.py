@@ -24,7 +24,13 @@ FILE_MAGIC = b"LUNANNUE"
 # the output layer's weights and biases here, and the engine divides by
 # FV_SCALE either way. The version is for the layout.
 FILE_VERSION = 1
+FILE_VERSION_V2 = 2
 HEADER_BYTES = 32
+HEADER_BYTES_V2 = 40
+
+ARCH_SKIP_L1 = 1
+ARCH_PAIRWISE_FT = 2
+ARCH_KNOWN_MASK = ARCH_SKIP_L1 | ARCH_PAIRWISE_FT
 
 ACTIVATION_SCALE = 127
 WEIGHT_SCALE_BITS = 6
@@ -54,17 +60,26 @@ MAX_EVAL_SCORE = 16000
 class QuantizedNet:
     ft_weight: np.ndarray  # (FEATURE_DIMS, ft_dim) int16
     ft_bias: np.ndarray  # (ft_dim,) int16
-    l1_weight: np.ndarray  # (l1_out, 2*ft_dim) int8
+    l1_weight: np.ndarray  # (l1_out, l1_in) int8
     l1_bias: np.ndarray  # (l1_out,) int32
     l2_weight: np.ndarray  # (l2_out, l1_out) int8
     l2_bias: np.ndarray  # (l2_out,) int32
-    l3_weight: np.ndarray  # (l2_out,) int8
+    l3_weight: np.ndarray  # (l3_in,) int8
     l3_bias: np.ndarray  # (1,) int32
     scale_generation: int = 0  # which scale l1_weight and l1_bias are on
+    arch_flags: int = 0  # v2 architecture bitmask (ARCH_*)
 
     @property
     def ft_dim(self) -> int:
         return self.ft_bias.shape[0]
+
+    @property
+    def skip_l1(self) -> bool:
+        return bool(self.arch_flags & ARCH_SKIP_L1)
+
+    @property
+    def pairwise_ft(self) -> bool:
+        return bool(self.arch_flags & ARCH_PAIRWISE_FT)
 
     @property
     def l1_scale_bits(self) -> int:
@@ -103,8 +118,13 @@ def quantize(model, scale_generation: int = CURRENT_SCALE_GENERATION) -> tuple[Q
     """
     import torch
 
+    skip_l1 = bool(getattr(model, "skip_l1", False))
+    pairwise_ft = bool(getattr(model, "pairwise_ft", False))
+    arch_flags = (ARCH_SKIP_L1 if skip_l1 else 0) | (ARCH_PAIRWISE_FT if pairwise_ft else 0)
+
     l1_weight_scale = 1 << L1_WEIGHT_SCALE_BITS[scale_generation]
     l1_bias_scale = ACTIVATION_SCALE * l1_weight_scale
+    eff_l1_weight_scale = l1_weight_scale * (128.0 / 127.0) if pairwise_ft else l1_weight_scale
 
     with torch.no_grad():
         state = {name: value.detach().cpu().numpy() for name, value in model.state_dict().items()}
@@ -112,7 +132,7 @@ def quantize(model, scale_generation: int = CURRENT_SCALE_GENERATION) -> tuple[Q
     report = {}
     ft_weight, report["ft_weight"] = _round_clip(state["ft.weight"], ACTIVATION_SCALE, np.int16)
     ft_bias, report["ft_bias"] = _round_clip(state["ft_bias"], ACTIVATION_SCALE, np.int16)
-    l1_weight, report["l1_weight"] = _round_clip(state["l1.weight"], l1_weight_scale, np.int8)
+    l1_weight, report["l1_weight"] = _round_clip(state["l1.weight"], eff_l1_weight_scale, np.int8)
     l1_bias, report["l1_bias"] = _round_clip(state["l1.bias"], l1_bias_scale, np.int32)
     l2_weight, report["l2_weight"] = _round_clip(state["l2.weight"], WEIGHT_SCALE, np.int8)
     l2_bias, report["l2_bias"] = _round_clip(state["l2.bias"], HIDDEN_BIAS_SCALE, np.int32)
@@ -132,23 +152,31 @@ def quantize(model, scale_generation: int = CURRENT_SCALE_GENERATION) -> tuple[Q
             l3_weight=l3_weight,
             l3_bias=l3_bias,
             scale_generation=scale_generation,
+            arch_flags=arch_flags,
         ),
         report,
     )
 
 
 def write(net: QuantizedNet, path: str) -> None:
+    if net.arch_flags & ~ARCH_KNOWN_MASK:
+        raise ValueError(f"unknown architecture flags {net.arch_flags}")
+    is_v2 = net.arch_flags != 0
     header = struct.pack(
         "<8sIIIIII",
         FILE_MAGIC,
-        FILE_VERSION,
+        FILE_VERSION_V2 if is_v2 else FILE_VERSION,
         features.FEATURE_DIMS,
         net.ft_dim,
         net.l1_weight.shape[0],
         net.l2_weight.shape[0],
         net.scale_generation,
     )
-    assert len(header) == HEADER_BYTES
+    if is_v2:
+        header += struct.pack("<II", net.arch_flags, 0)
+        assert len(header) == HEADER_BYTES_V2
+    else:
+        assert len(header) == HEADER_BYTES
     with open(path, "wb") as handle:
         handle.write(header)
         # The order the engine reads them in: bias then weights, layer by
@@ -173,8 +201,10 @@ def read(path: str) -> QuantizedNet:
         )
         if magic != FILE_MAGIC:
             raise ValueError(f"{path}: not a luna nnue file")
-        if version != FILE_VERSION:
-            raise ValueError(f"{path}: version {version}, expected {FILE_VERSION}")
+        if version not in (FILE_VERSION, FILE_VERSION_V2):
+            raise ValueError(
+                f"{path}: version {version}, expected {FILE_VERSION} or {FILE_VERSION_V2}"
+            )
         if feature_dims != features.FEATURE_DIMS:
             raise ValueError(f"{path}: {feature_dims} features, expected {features.FEATURE_DIMS}")
         if generation >= len(L1_WEIGHT_SCALE_BITS):
@@ -182,6 +212,22 @@ def read(path: str) -> QuantizedNet:
                 f"{path}: unknown quantization scale generation {generation}; "
                 f"this trainer knows 0..{len(L1_WEIGHT_SCALE_BITS) - 1}"
             )
+
+        arch_flags = 0
+        if version == FILE_VERSION_V2:
+            ext = handle.read(HEADER_BYTES_V2 - HEADER_BYTES)
+            if len(ext) != HEADER_BYTES_V2 - HEADER_BYTES:
+                raise ValueError(f"{path}: too short to hold a v2 header")
+            arch_flags, _reserved = struct.unpack("<II", ext)
+            if arch_flags & ~ARCH_KNOWN_MASK:
+                raise ValueError(f"{path}: unknown v2 architecture flags {arch_flags}")
+
+        pairwise_ft = bool(arch_flags & ARCH_PAIRWISE_FT)
+        skip_l1 = bool(arch_flags & ARCH_SKIP_L1)
+        if pairwise_ft and ft_dim % 2 != 0:
+            raise ValueError(f"{path}: ft_dim {ft_dim} must be even for pairwise_ft")
+        l1_in = ft_dim if pairwise_ft else 2 * ft_dim
+        l3_in = (l2_out + l1_out) if skip_l1 else l2_out
 
         def take(count, dtype):
             raw = handle.read(count * np.dtype(dtype).itemsize)
@@ -192,11 +238,11 @@ def read(path: str) -> QuantizedNet:
         ft_bias = take(ft_dim, "<i2")
         ft_weight = take(feature_dims * ft_dim, "<i2").reshape(feature_dims, ft_dim)
         l1_bias = take(l1_out, "<i4")
-        l1_weight = take(l1_out * 2 * ft_dim, "<i1").reshape(l1_out, 2 * ft_dim)
+        l1_weight = take(l1_out * l1_in, "<i1").reshape(l1_out, l1_in)
         l2_bias = take(l2_out, "<i4")
         l2_weight = take(l2_out * l1_out, "<i1").reshape(l2_out, l1_out)
         l3_bias = take(1, "<i4")
-        l3_weight = take(l2_out, "<i1")
+        l3_weight = take(l3_in, "<i1")
 
     return QuantizedNet(
         ft_weight=ft_weight,
@@ -208,6 +254,7 @@ def read(path: str) -> QuantizedNet:
         l3_weight=l3_weight,
         l3_bias=l3_bias,
         scale_generation=generation,
+        arch_flags=arch_flags,
     )
 
 
@@ -217,6 +264,8 @@ def random_net(
     l1_out: int = 32,
     l2_out: int = 32,
     scale_generation: int = CURRENT_SCALE_GENERATION,
+    skip_l1: bool = False,
+    pairwise_ft: bool = False,
 ):
     """An untrained network, for checking that the two sides agree.
 
@@ -226,17 +275,23 @@ def random_net(
     so that 38 of its rows plus a bias cannot overflow the engine's int16
     accumulator, which is a property of a trained network too.
     """
+    if pairwise_ft and ft_dim % 2 != 0:
+        raise ValueError(f"ft_dim must be even when pairwise_ft is enabled, got {ft_dim}")
+    arch_flags = (ARCH_SKIP_L1 if skip_l1 else 0) | (ARCH_PAIRWISE_FT if pairwise_ft else 0)
+    l1_in = ft_dim if pairwise_ft else 2 * ft_dim
+    l3_in = (l2_out + l1_out) if skip_l1 else l2_out
     rng = np.random.default_rng(seed)
     return QuantizedNet(
         ft_weight=rng.integers(-40, 41, size=(features.FEATURE_DIMS, ft_dim), dtype=np.int16),
         ft_bias=rng.integers(-127, 128, size=ft_dim, dtype=np.int16),
-        l1_weight=rng.integers(-127, 128, size=(l1_out, 2 * ft_dim)).astype(np.int8),
+        l1_weight=rng.integers(-127, 128, size=(l1_out, l1_in)).astype(np.int8),
         l1_bias=rng.integers(-4000, 4001, size=l1_out, dtype=np.int32),
         l2_weight=rng.integers(-127, 128, size=(l2_out, l1_out)).astype(np.int8),
         l2_bias=rng.integers(-4000, 4001, size=l2_out, dtype=np.int32),
-        l3_weight=rng.integers(-127, 128, size=l2_out).astype(np.int8),
+        l3_weight=rng.integers(-127, 128, size=l3_in).astype(np.int8),
         l3_bias=rng.integers(-9600, 9601, size=1, dtype=np.int32),
         scale_generation=scale_generation,
+        arch_flags=arch_flags,
     )
 
 
@@ -245,6 +300,12 @@ def random_net(
 
 def _clipped_relu_16(values: np.ndarray) -> np.ndarray:
     return np.clip(values, 0, ACTIVATION_SCALE).astype(np.uint8)
+
+
+def _pairwise_relu_16(values: np.ndarray) -> np.ndarray:
+    pair_dim = values.shape[1] // 2
+    c = np.clip(values, 0, ACTIVATION_SCALE).astype(np.int32)
+    return ((c[:, :pair_dim] * c[:, pair_dim:]) >> 7).astype(np.uint8)
 
 
 def _clipped_relu_32(values: np.ndarray, scale_bits: int) -> np.ndarray:
@@ -290,12 +351,16 @@ def forward(net: QuantizedNet, black: np.ndarray, white: np.ndarray, stm: np.nda
     own = np.where(pick, white_half, black_half)
     opponent = np.where(pick, black_half, white_half)
 
-    x = np.concatenate([_clipped_relu_16(own), _clipped_relu_16(opponent)], axis=1)
+    if net.pairwise_ft:
+        x = np.concatenate([_pairwise_relu_16(own), _pairwise_relu_16(opponent)], axis=1)
+    else:
+        x = np.concatenate([_clipped_relu_16(own), _clipped_relu_16(opponent)], axis=1)
     l1 = x.astype(np.int32) @ net.l1_weight.astype(np.int32).T + net.l1_bias.astype(np.int32)
-    x = _clipped_relu_32(l1, net.l1_scale_bits)
-    l2 = x.astype(np.int32) @ net.l2_weight.astype(np.int32).T + net.l2_bias.astype(np.int32)
-    x = _clipped_relu_32(l2, WEIGHT_SCALE_BITS)
-    out = x.astype(np.int32) @ net.l3_weight.astype(np.int32) + net.l3_bias.astype(np.int32)
+    a1 = _clipped_relu_32(l1, net.l1_scale_bits)
+    l2 = a1.astype(np.int32) @ net.l2_weight.astype(np.int32).T + net.l2_bias.astype(np.int32)
+    a2 = _clipped_relu_32(l2, WEIGHT_SCALE_BITS)
+    a3_in = np.concatenate([a2, a1], axis=1) if net.skip_l1 else a2
+    out = a3_in.astype(np.int32) @ net.l3_weight.astype(np.int32) + net.l3_bias.astype(np.int32)
     return l1, l2, out
 
 
@@ -391,9 +456,14 @@ def correct_biases(net: QuantizedNet, model, black, white, stm) -> dict:
     pick = stm_arr[:, None] == 1
     own = np.where(pick, white_half, black_half)
     opponent = np.where(pick, black_half, white_half)
-    x0 = np.concatenate([_clipped_relu_16(own), _clipped_relu_16(opponent)], axis=1).astype(
-        np.int32
-    )
+    if net.pairwise_ft:
+        x0 = np.concatenate(
+            [_pairwise_relu_16(own), _pairwise_relu_16(opponent)], axis=1
+        ).astype(np.int32)
+    else:
+        x0 = np.concatenate(
+            [_clipped_relu_16(own), _clipped_relu_16(opponent)], axis=1
+        ).astype(np.int32)
     l1_w = net.l1_weight.astype(np.int32).T
     l2_w = net.l2_weight.astype(np.int32).T
     l3_w = net.l3_weight.astype(np.int32)
@@ -403,7 +473,8 @@ def correct_biases(net: QuantizedNet, model, black, white, stm) -> dict:
         a1 = _clipped_relu_32(l1, net.l1_scale_bits).astype(np.int32)
         l2 = a1 @ l2_w + net.l2_bias.astype(np.int32)
         a2 = _clipped_relu_32(l2, WEIGHT_SCALE_BITS).astype(np.int32)
-        out = a2 @ l3_w + net.l3_bias.astype(np.int32)
+        a3_in = np.concatenate([a2, a1], axis=1) if net.skip_l1 else a2
+        out = a3_in @ l3_w + net.l3_bias.astype(np.int32)
         return l1, l2, out
 
     def mean_output_error() -> float:

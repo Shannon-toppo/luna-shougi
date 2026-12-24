@@ -76,9 +76,20 @@ OUTPUT_WEIGHT_LIMIT = 127.0 / (PONANZA_CONSTANT * 16.0 / 127.0)
 
 
 class HalfKP(nn.Module):
-    def __init__(self, ft_dim: int = FT_DIM, l1_out: int = L1_OUT, l2_out: int = L2_OUT):
+    def __init__(
+        self,
+        ft_dim: int = FT_DIM,
+        l1_out: int = L1_OUT,
+        l2_out: int = L2_OUT,
+        skip_l1: bool = False,
+        pairwise_ft: bool = False,
+    ):
         super().__init__()
+        if pairwise_ft and ft_dim % 2 != 0:
+            raise ValueError(f"ft_dim must be even when pairwise_ft is enabled, got {ft_dim}")
         self.ft_dim = ft_dim
+        self.skip_l1 = skip_l1
+        self.pairwise_ft = pairwise_ft
         # EmbeddingBag rather than a Linear over 125388 inputs: only 38 of
         # them are ever on, and summing 38 rows is the whole computation. A
         # dense matmul would be three thousand times the work for the same
@@ -91,9 +102,11 @@ class HalfKP(nn.Module):
         # train.py runs two optimizers.
         self.ft = nn.EmbeddingBag(features.FEATURE_DIMS, ft_dim, mode="sum", sparse=True)
         self.ft_bias = nn.Parameter(torch.zeros(ft_dim))
-        self.l1 = nn.Linear(2 * ft_dim, l1_out)
+        l1_in = ft_dim if pairwise_ft else 2 * ft_dim
+        l3_in = (l2_out + l1_out) if skip_l1 else l2_out
+        self.l1 = nn.Linear(l1_in, l1_out)
         self.l2 = nn.Linear(l1_out, l2_out)
-        self.out = nn.Linear(l2_out, 1)
+        self.out = nn.Linear(l3_in, 1)
 
         # Small, because the accumulator adds 38 of them together and the
         # clamp at 1.0 would otherwise saturate every unit from the first step.
@@ -110,15 +123,25 @@ class HalfKP(nn.Module):
         own = torch.where(white_to_move, white_half, black_half)
         opponent = torch.where(white_to_move, black_half, white_half)
 
-        x = torch.cat([own, opponent], dim=1).clamp(0.0, 1.0)
-        x = self.l1(x).clamp(0.0, 1.0)
-        x = self.l2(x).clamp(0.0, 1.0)
-        return self.out(x).squeeze(1)
+        if self.pairwise_ft:
+            pair_dim = self.ft_dim // 2
+            own_c = own.clamp(0.0, 1.0)
+            opp_c = opponent.clamp(0.0, 1.0)
+            own_p = own_c[:, :pair_dim] * own_c[:, pair_dim:]
+            opp_p = opp_c[:, :pair_dim] * opp_c[:, pair_dim:]
+            x = torch.cat([own_p, opp_p], dim=1)
+        else:
+            x = torch.cat([own, opponent], dim=1).clamp(0.0, 1.0)
+        a1 = self.l1(x).clamp(0.0, 1.0)
+        a2 = self.l2(a1).clamp(0.0, 1.0)
+        out_in = torch.cat([a2, a1], dim=1) if self.skip_l1 else a2
+        return self.out(out_in).squeeze(1)
 
     @torch.no_grad()
     def clip_weights(self) -> None:
         """Keep every weight inside what the quantized engine can hold."""
-        self.l1.weight.clamp_(-L1_WEIGHT_LIMIT, L1_WEIGHT_LIMIT)
+        l1_limit = L1_WEIGHT_LIMIT * (127.0 / 128.0) if self.pairwise_ft else L1_WEIGHT_LIMIT
+        self.l1.weight.clamp_(-l1_limit, l1_limit)
         self.l2.weight.clamp_(-L2_WEIGHT_LIMIT, L2_WEIGHT_LIMIT)
         self.out.weight.clamp_(-OUTPUT_WEIGHT_LIMIT, OUTPUT_WEIGHT_LIMIT)
 

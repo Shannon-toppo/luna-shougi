@@ -47,6 +47,10 @@ constexpr int kL2In = kL1Out;
 constexpr int kL2Out = 32;
 constexpr int kL3In = kL2Out;
 
+constexpr bool IsSupportedHiddenDim(int dim) {
+  return dim == 32 || dim == 64;
+}
+
 // --- Quantization ---------------------------------------------------------
 //
 // The trainer works in floats; the engine works in integers, and the two have
@@ -146,7 +150,14 @@ inline constexpr char kFileMagic[8] = {'L', 'U', 'N', 'A', 'N', 'N', 'U', 'E'};
 // would have made this engine reject every network whose result is written
 // down in docs/, which is a comparison lost for nothing.
 constexpr uint32_t kFileVersion = 1;
+constexpr uint32_t kFileVersionV2 = 2;
 constexpr size_t kHeaderBytes = 32;
+constexpr size_t kHeaderBytesV2 = 40;
+
+// Architecture extension bitmask stored in v2 headers (offset 32).
+constexpr uint32_t kArchSkipL1 = 1u << 0;
+constexpr uint32_t kArchPairwiseFt = 1u << 1;
+constexpr uint32_t kArchKnownMask = kArchSkipL1 | kArchPairwiseFt;
 
 // Memory the SIMD kernels can load from with vector instructions.
 template <typename T>
@@ -191,15 +202,24 @@ struct alignas(kSimdAlignment) Accumulator {
 
 // The quantized parameters, laid out the way the file stores them.
 struct Weights {
-  AlignedBuffer<int16_t> ft_weight;  // [kFeatureDimensions][kTransformedDim]
-  AlignedBuffer<int16_t> ft_bias;    // [kTransformedDim]
-  AlignedBuffer<int8_t> l1_weight;         // [kL1Out][kL1In]
-  AlignedBuffer<int8_t> l1_weight_sparse;  // [kL1In / 4][kL1Out][4]
-  AlignedBuffer<int32_t> l1_bias;          // [kL1Out]
-  AlignedBuffer<int8_t> l2_weight;   // [kL2Out][kL2In]
-  AlignedBuffer<int32_t> l2_bias;    // [kL2Out]
-  AlignedBuffer<int8_t> l3_weight;   // [kL3In]
-  AlignedBuffer<int32_t> l3_bias;    // [1]
+  AlignedBuffer<int16_t> ft_weight;        // [kFeatureDimensions][kTransformedDim]
+  AlignedBuffer<int16_t> ft_bias;          // [kTransformedDim]
+  AlignedBuffer<int8_t> l1_weight;         // [l1_out][L1In()]
+  AlignedBuffer<int8_t> l1_weight_sparse;  // [L1In() / 4][l1_out][4]
+  AlignedBuffer<int32_t> l1_bias;          // [l1_out]
+  AlignedBuffer<int8_t> l2_weight;         // [l2_out][l1_out]
+  AlignedBuffer<int32_t> l2_bias;          // [l2_out]
+  AlignedBuffer<int8_t> l3_weight;         // [L3In()]
+  AlignedBuffer<int32_t> l3_bias;          // [1]
+
+  int l1_out = kL1Out;
+  int l2_out = kL2Out;
+  uint32_t arch_flags = 0;
+
+  bool SkipL1() const { return (arch_flags & kArchSkipL1) != 0; }
+  bool PairwiseFt() const { return (arch_flags & kArchPairwiseFt) != 0; }
+  int L1In() const { return PairwiseFt() ? kTransformedDim : kL1In; }
+  int L3In() const { return SkipL1() ? (l2_out + l1_out) : l2_out; }
 
   // Which scale l1_weight and l1_bias are on; an index into
   // kL1WeightScaleBits, taken from the file. Zero is the right default and
@@ -209,7 +229,7 @@ struct Weights {
 
   // All zeros, which evaluates every position as a draw. Tests fill it in;
   // ReadFrom calls it before reading.
-  void Allocate();
+  void Allocate(int l1_out_dim = kL1Out, int l2_out_dim = kL2Out, uint32_t flags = 0);
   bool Allocated() const { return !ft_bias.Empty(); }
 };
 
@@ -223,9 +243,14 @@ class Network {
   bool Loaded() const { return loaded_; }
   void Clear() { loaded_ = false; }
 
+  int L1Out() const { return weights_.l1_out; }
+  int L2Out() const { return weights_.l2_out; }
+  uint32_t ArchFlags() const { return weights_.arch_flags; }
+
   // For tests and for tooling that builds a network rather than reading one.
   // Marks the network usable.
   Weights& Parameters();
+  Weights& Parameters(int l1_out, int l2_out, uint32_t arch_flags = 0);
   const Weights& Parameters() const { return weights_; }
 
   const int16_t* FeatureRow(int index) const {
@@ -240,12 +265,16 @@ class Network {
   // from `side_to_move`'s point of view.
   int Propagate(const Accumulator& acc, Color side_to_move) const;
 
-  // Rebuilds the transposed L1 weight layout used by AffineSparse32. Called
-  // automatically by ReadFrom(); callers that mutate Parameters() directly can
-  // call this to opt into the sparse kernel, or leave it unset to use dense.
+  // Rebuilds the transposed L1 weight layout used by AffineSparse{32,64}Relu.
+  // Called automatically by ReadFrom(); callers that mutate Parameters()
+  // directly can call this to opt into the sparse kernel, or leave it unset
+  // to use dense.
   void PrepareSparseWeights();
 
  private:
+  template <int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
+  int PropagateShape(const Accumulator& acc, Color side_to_move) const;
+
   Weights weights_;
   bool loaded_ = false;
   bool sparse_ready_ = false;

@@ -61,6 +61,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="feature transformer width per perspective. The engine has to be "
                              "built for the same number (-DLUNA_TRANSFORMED_DIM) or it will "
                              "refuse the exported file")
+    parser.add_argument("--l1-out", type=int, default=model_module.L1_OUT,
+                        help="first hidden layer output width. The engine has to be built "
+                             "for the same width or it will refuse the exported file")
+    parser.add_argument("--l2-out", type=int, default=model_module.L2_OUT,
+                        help="second hidden layer output width. The engine has to be built "
+                             "for the same width or it will refuse the exported file")
+    parser.add_argument("--skip-l1", action="store_true",
+                        help="concatenate L1 activations with L2 activations at the output "
+                             "layer (writes NNUE v2 format)")
+    parser.add_argument("--pairwise-ft", action="store_true",
+                        help="multiply paired halves of each feature transformer perspective "
+                             "before L1 (requires even --ft-dim; writes NNUE v2 format)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--chunk-samples", type=int, default=1 << 20,
                         help="samples read at a time and shuffled together")
@@ -94,7 +106,17 @@ def build_parser() -> argparse.ArgumentParser:
 # Arguments that decide the shape of the run rather than how it is driven.
 # Changing one of these on a resume changes what is being trained, so they are
 # taken from the checkpoint unless they were given again explicitly.
-_STRUCTURAL = ("data", "batch_size", "seed", "chunk_samples", "ft_dim")
+_STRUCTURAL = (
+    "data",
+    "batch_size",
+    "seed",
+    "chunk_samples",
+    "ft_dim",
+    "l1_out",
+    "l2_out",
+    "skip_l1",
+    "pairwise_ft",
+)
 
 
 def merge_with_checkpoint(args, saved: dict, given: set[str]) -> argparse.Namespace:
@@ -166,7 +188,13 @@ def main(argv: list[str]) -> int:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed & 0xFFFFFFFF)
 
-    net = model_module.HalfKP(ft_dim=args.ft_dim).to(device)
+    net = model_module.HalfKP(
+        ft_dim=args.ft_dim,
+        l1_out=args.l1_out,
+        l2_out=args.l2_out,
+        skip_l1=args.skip_l1,
+        pairwise_ft=args.pairwise_ft,
+    ).to(device)
     # Two optimizers because the feature transformer's gradient is sparse and
     # everything else's is not. SparseAdam only touches the rows a batch
     # actually used; plain Adam would rewrite all 32 million every step.

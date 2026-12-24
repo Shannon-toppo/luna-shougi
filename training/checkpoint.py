@@ -67,15 +67,22 @@ def load(path: str | Path) -> dict:
 def build_model(state: dict):
     """The model the checkpoint was trained with, shaped from its own args.
 
-    The width is a run-time choice on this side and a compile-time one in the
+    The widths are a run-time choice on this side and a compile-time one in the
     engine, so anything that loads a checkpoint has to take the shape from the
-    checkpoint rather than from model.FT_DIM. Older checkpoints have no
-    ft_dim in their args and were all trained at the default.
+    checkpoint rather than from model.FT_DIM / L1_OUT / L2_OUT. Older
+    checkpoints have no ft_dim, l1_out or l2_out in their args and were all
+    trained at the defaults.
     """
     from . import model as model_module
 
     args = state.get("args") or {}
-    net = model_module.HalfKP(ft_dim=args.get("ft_dim", model_module.FT_DIM))
+    net = model_module.HalfKP(
+        ft_dim=args.get("ft_dim", model_module.FT_DIM),
+        l1_out=args.get("l1_out", model_module.L1_OUT),
+        l2_out=args.get("l2_out", model_module.L2_OUT),
+        skip_l1=args.get("skip_l1", False),
+        pairwise_ft=args.get("pairwise_ft", False),
+    )
     net.load_state_dict(state["model"])
     return net
 

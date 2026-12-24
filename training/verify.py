@@ -158,6 +158,14 @@ def main(argv: list[str]) -> int:
                              "Needs no trained net and no torch, which is what makes this "
                              "runnable in CI on every push.")
     parser.add_argument("--seed", type=int, default=0, help="seed for --random-net")
+    parser.add_argument("--l1-out", type=int, default=32,
+                        help="first hidden layer width for --random-net")
+    parser.add_argument("--l2-out", type=int, default=32,
+                        help="second hidden layer width for --random-net")
+    parser.add_argument("--skip-l1", action="store_true",
+                        help="enable skip L1 connection for --random-net (writes NNUE v2)")
+    parser.add_argument("--pairwise-ft", action="store_true",
+                        help="enable pairwise FT multiplication for --random-net (writes NNUE v2)")
     parser.add_argument("--scale-generation", type=int,
                         default=quantize.CURRENT_SCALE_GENERATION,
                         help="which quantization scales --random-net should use. Both are "
@@ -179,7 +187,14 @@ def main(argv: list[str]) -> int:
         # Written out and read back rather than used in memory, so that the
         # file format is part of what gets checked.
         quantize.write(
-            quantize.random_net(args.seed, scale_generation=args.scale_generation),
+            quantize.random_net(
+                args.seed,
+                l1_out=args.l1_out,
+                l2_out=args.l2_out,
+                scale_generation=args.scale_generation,
+                skip_l1=args.skip_l1,
+                pairwise_ft=args.pairwise_ft,
+            ),
             args.random_net,
         )
         args.net = args.random_net

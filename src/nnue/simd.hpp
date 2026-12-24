@@ -110,6 +110,34 @@ inline int ClippedReluWithNnz(const int16_t* in0,
   return count;
 }
 
+// Pairwise ClippedReLU multiplication: splits `in` of length `2 * pair_dim`
+// into halves, clamps both to [0, 127], and stores `(a * b) >> 7`.
+inline void PairwiseRelu(const int16_t* in, uint8_t* out, int pair_dim) {
+  for (int i = 0; i < pair_dim; ++i) {
+    const int a = in[i] < 0 ? 0 : (in[i] > 127 ? 127 : in[i]);
+    const int b = in[pair_dim + i] < 0 ? 0 : (in[pair_dim + i] > 127 ? 127 : in[pair_dim + i]);
+    out[i] = static_cast<uint8_t>((a * b) >> 7);
+  }
+}
+
+inline int PairwiseReluWithNnz(const int16_t* in0,
+                               const int16_t* in1,
+                               uint8_t* out,
+                               uint16_t* nnz,
+                               int half_dim) {
+  const int pair_dim = half_dim / 2;
+  PairwiseRelu(in0, out, pair_dim);
+  PairwiseRelu(in1, out + pair_dim, pair_dim);
+  const int chunks = (2 * pair_dim) / 4;
+  int count = 0;
+  for (int c = 0; c < chunks; ++c) {
+    if ((out[4 * c + 0] | out[4 * c + 1] | out[4 * c + 2] | out[4 * c + 3]) != 0) {
+      nnz[count++] = static_cast<uint16_t>(c);
+    }
+  }
+  return count;
+}
+
 // Arithmetic right shift by `shift` and clamp to [0, 127] for int32 outputs.
 inline void ClippedRelu32(const int32_t* in, uint8_t* out, int dim, int shift) {
   for (int i = 0; i < dim; ++i) {
@@ -159,14 +187,14 @@ inline void AffineSparse32(const int8_t* transposed_weights,
 
 // Fused sparse L1 affine + ClippedRelu32 using pre-extracted non-zero chunk
 // indices from ClippedReluWithNnz.
-inline void AffineSparse32Relu(const int8_t* transposed_weights,
-                               const int32_t* biases,
-                               const uint8_t* input,
-                               const uint16_t* nnz,
-                               int nnz_count,
-                               uint8_t* out_a1,
-                               int shift) {
-  constexpr int kOut = 32;
+template <int kOut>
+inline void AffineSparseReluRef(const int8_t* transposed_weights,
+                                const int32_t* biases,
+                                const uint8_t* input,
+                                const uint16_t* nnz,
+                                int nnz_count,
+                                uint8_t* out_a1,
+                                int shift) {
   int32_t acc[kOut];
   for (int o = 0; o < kOut; ++o) acc[o] = biases[o];
   for (int idx = 0; idx < nnz_count; ++idx) {
@@ -182,6 +210,26 @@ inline void AffineSparse32Relu(const int8_t* transposed_weights,
     }
   }
   ClippedRelu32(acc, out_a1, kOut, shift);
+}
+
+inline void AffineSparse32Relu(const int8_t* transposed_weights,
+                               const int32_t* biases,
+                               const uint8_t* input,
+                               const uint16_t* nnz,
+                               int nnz_count,
+                               uint8_t* out_a1,
+                               int shift) {
+  AffineSparseReluRef<32>(transposed_weights, biases, input, nnz, nnz_count, out_a1, shift);
+}
+
+inline void AffineSparse64Relu(const int8_t* transposed_weights,
+                               const int32_t* biases,
+                               const uint8_t* input,
+                               const uint16_t* nnz,
+                               int nnz_count,
+                               uint8_t* out_a1,
+                               int shift) {
+  AffineSparseReluRef<64>(transposed_weights, biases, input, nnz, nnz_count, out_a1, shift);
 }
 
 // Register-blocked refresh: half = bias + sum_k rows[k].
@@ -436,6 +484,88 @@ inline int ClippedReluWithNnz(const int16_t* in0,
   return count;
 }
 
+inline void PairwiseRelu(const int16_t* in, uint8_t* out, int pair_dim) {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i v127 = _mm256_set1_epi16(127);
+  int i = 0;
+  for (; i + 32 <= pair_dim; i += 32) {
+    const __m256i a0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)), zero),
+        v127);
+    const __m256i b0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + pair_dim + i)),
+                         zero),
+        v127);
+    const __m256i a1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 16)), zero),
+        v127);
+    const __m256i b1 = _mm256_min_epi16(
+        _mm256_max_epi16(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + pair_dim + i + 16)), zero),
+        v127);
+    const __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 7);
+    const __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 7);
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), packed);
+  }
+  for (; i < pair_dim; ++i) {
+    const int a = in[i] < 0 ? 0 : (in[i] > 127 ? 127 : in[i]);
+    const int b = in[pair_dim + i] < 0 ? 0 : (in[pair_dim + i] > 127 ? 127 : in[pair_dim + i]);
+    out[i] = static_cast<uint8_t>((a * b) >> 7);
+  }
+}
+
+inline int PairwiseReluHalfNnz(const int16_t* in,
+                               uint8_t* out,
+                               uint16_t* nnz,
+                               int pair_dim,
+                               int chunk_offset,
+                               int count) {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i v127 = _mm256_set1_epi16(127);
+  for (int i = 0; i < pair_dim; i += 32) {
+    const __m256i a0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)), zero),
+        v127);
+    const __m256i b0 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + pair_dim + i)),
+                         zero),
+        v127);
+    const __m256i a1 = _mm256_min_epi16(
+        _mm256_max_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 16)), zero),
+        v127);
+    const __m256i b1 = _mm256_min_epi16(
+        _mm256_max_epi16(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + pair_dim + i + 16)), zero),
+        v127);
+    const __m256i p0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 7);
+    const __m256i p1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 7);
+    const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), packed);
+    unsigned mask = static_cast<unsigned>(
+        _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(packed, zero))));
+    mask = (~mask) & 0xFFu;
+    const int base = chunk_offset + (i >> 2);
+    while (mask != 0) {
+      const int bit = std::countr_zero(mask);
+      mask &= mask - 1;
+      nnz[count++] = static_cast<uint16_t>(base + bit);
+    }
+  }
+  return count;
+}
+
+inline int PairwiseReluWithNnz(const int16_t* in0,
+                               const int16_t* in1,
+                               uint8_t* out,
+                               uint16_t* nnz,
+                               int half_dim) {
+  const int pair_dim = half_dim / 2;
+  int count = PairwiseReluHalfNnz(in0, out, nnz, pair_dim, 0, 0);
+  count = PairwiseReluHalfNnz(in1, out + pair_dim, nnz, pair_dim, pair_dim >> 2, count);
+  return count;
+}
+
 inline void StoreRelu32FromRegs(__m256i v0, __m256i v1, __m256i v2, __m256i v3, uint8_t* out,
                                 int shift) {
   const __m256i zero = _mm256_setzero_si256();
@@ -601,6 +731,92 @@ inline void AffineSparse32Relu(const int8_t* transposed_weights,
   }
 
   StoreRelu32FromRegs(acc0, acc1, acc2, acc3, out_a1, shift);
+#endif
+}
+
+inline void AffineSparse64Relu(const int8_t* transposed_weights,
+                               const int32_t* biases,
+                               const uint8_t* input,
+                               const uint16_t* nnz,
+                               int nnz_count,
+                               uint8_t* out_a1,
+                               int shift) {
+  const auto* in32 = reinterpret_cast<const int32_t*>(input);
+
+#if defined(LUNA_NNUE_AVX512_VNNI)
+  __m512i acc0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(biases + 0));
+  __m512i acc1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(biases + 16));
+  __m512i acc2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(biases + 32));
+  __m512i acc3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(biases + 48));
+
+  int idx = 0;
+  for (; idx + 2 <= nnz_count; idx += 2) {
+    const int c0 = nnz[idx + 0];
+    const int c1 = nnz[idx + 1];
+    const __m512i in0 = _mm512_set1_epi32(in32[c0]);
+    const __m512i in1 = _mm512_set1_epi32(in32[c1]);
+    const int8_t* col0 = transposed_weights + static_cast<size_t>(c0) * 256;
+    const int8_t* col1 = transposed_weights + static_cast<size_t>(c1) * 256;
+    acc0 = _mm512_dpbusd_epi32(acc0, in0, _mm512_loadu_si512(col0 + 0));
+    acc1 = _mm512_dpbusd_epi32(acc1, in0, _mm512_loadu_si512(col0 + 64));
+    acc2 = _mm512_dpbusd_epi32(acc2, in0, _mm512_loadu_si512(col0 + 128));
+    acc3 = _mm512_dpbusd_epi32(acc3, in0, _mm512_loadu_si512(col0 + 192));
+    acc0 = _mm512_dpbusd_epi32(acc0, in1, _mm512_loadu_si512(col1 + 0));
+    acc1 = _mm512_dpbusd_epi32(acc1, in1, _mm512_loadu_si512(col1 + 64));
+    acc2 = _mm512_dpbusd_epi32(acc2, in1, _mm512_loadu_si512(col1 + 128));
+    acc3 = _mm512_dpbusd_epi32(acc3, in1, _mm512_loadu_si512(col1 + 192));
+  }
+  for (; idx < nnz_count; ++idx) {
+    const int c = nnz[idx];
+    const __m512i in_val = _mm512_set1_epi32(in32[c]);
+    const int8_t* col = transposed_weights + static_cast<size_t>(c) * 256;
+    acc0 = _mm512_dpbusd_epi32(acc0, in_val, _mm512_loadu_si512(col + 0));
+    acc1 = _mm512_dpbusd_epi32(acc1, in_val, _mm512_loadu_si512(col + 64));
+    acc2 = _mm512_dpbusd_epi32(acc2, in_val, _mm512_loadu_si512(col + 128));
+    acc3 = _mm512_dpbusd_epi32(acc3, in_val, _mm512_loadu_si512(col + 192));
+  }
+
+  StoreRelu32FromRegs(_mm512_castsi512_si256(acc0), _mm512_extracti64x4_epi64(acc0, 1),
+                      _mm512_castsi512_si256(acc1), _mm512_extracti64x4_epi64(acc1, 1),
+                      out_a1 + 0, shift);
+  StoreRelu32FromRegs(_mm512_castsi512_si256(acc2), _mm512_extracti64x4_epi64(acc2, 1),
+                      _mm512_castsi512_si256(acc3), _mm512_extracti64x4_epi64(acc3, 1),
+                      out_a1 + 32, shift);
+#else
+  const __m256i ones = _mm256_set1_epi16(1);
+  __m256i acc0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 0));
+  __m256i acc1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 8));
+  __m256i acc2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 16));
+  __m256i acc3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 24));
+  __m256i acc4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 32));
+  __m256i acc5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 40));
+  __m256i acc6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 48));
+  __m256i acc7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(biases + 56));
+
+  for (int idx = 0; idx < nnz_count; ++idx) {
+    const int c = nnz[idx];
+    const __m256i in_val = _mm256_set1_epi32(in32[c]);
+    const int8_t* col = transposed_weights + static_cast<size_t>(c) * 256;
+    acc0 = MaddUbsAdd32(acc0, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 0)), ones);
+    acc1 = MaddUbsAdd32(acc1, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 32)), ones);
+    acc2 = MaddUbsAdd32(acc2, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 64)), ones);
+    acc3 = MaddUbsAdd32(acc3, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 96)), ones);
+    acc4 = MaddUbsAdd32(acc4, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 128)), ones);
+    acc5 = MaddUbsAdd32(acc5, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 160)), ones);
+    acc6 = MaddUbsAdd32(acc6, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 192)), ones);
+    acc7 = MaddUbsAdd32(acc7, in_val,
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col + 224)), ones);
+  }
+
+  StoreRelu32FromRegs(acc0, acc1, acc2, acc3, out_a1 + 0, shift);
+  StoreRelu32FromRegs(acc4, acc5, acc6, acc7, out_a1 + 32, shift);
 #endif
 }
 
@@ -774,6 +990,40 @@ inline int ClippedReluWithNnz(const int16_t* in0,
   return count;
 }
 
+inline void PairwiseRelu(const int16_t* in, uint8_t* out, int pair_dim) {
+  const int16x8_t zero = vdupq_n_s16(0);
+  const int16x8_t v127 = vdupq_n_s16(127);
+  int i = 0;
+  for (; i + 8 <= pair_dim; i += 8) {
+    const int16x8_t a = vminq_s16(vmaxq_s16(vld1q_s16(in + i), zero), v127);
+    const int16x8_t b = vminq_s16(vmaxq_s16(vld1q_s16(in + pair_dim + i), zero), v127);
+    const uint16x8_t prod = vshrq_n_u16(vreinterpretq_u16_s16(vmulq_s16(a, b)), 7);
+    vst1_u8(out + i, vqmovn_u16(prod));
+  }
+  for (; i < pair_dim; ++i) {
+    const int a = in[i] < 0 ? 0 : (in[i] > 127 ? 127 : in[i]);
+    const int b = in[pair_dim + i] < 0 ? 0 : (in[pair_dim + i] > 127 ? 127 : in[pair_dim + i]);
+    out[i] = static_cast<uint8_t>((a * b) >> 7);
+  }
+}
+
+inline int PairwiseReluWithNnz(const int16_t* in0,
+                               const int16_t* in1,
+                               uint8_t* out,
+                               uint16_t* nnz,
+                               int half_dim) {
+  const int pair_dim = half_dim / 2;
+  PairwiseRelu(in0, out, pair_dim);
+  PairwiseRelu(in1, out + pair_dim, pair_dim);
+  const auto* in32 = reinterpret_cast<const uint32_t*>(out);
+  const int chunks = (2 * pair_dim) / 4;
+  int count = 0;
+  for (int c = 0; c < chunks; ++c) {
+    if (in32[c] != 0) nnz[count++] = static_cast<uint16_t>(c);
+  }
+  return count;
+}
+
 inline void ClippedRelu32(const int32_t* in, uint8_t* out, int dim, int shift) {
   const int8x16_t zero = vdupq_n_s8(0);
   const int32x4_t neg_shift = vdupq_n_s32(-shift);
@@ -845,6 +1095,33 @@ inline void AffineSparse32Relu(const int8_t* transposed_weights,
 #endif
 }
 
+inline void AffineSparse64Relu(const int8_t* transposed_weights,
+                               const int32_t* biases,
+                               const uint8_t* input,
+                               const uint16_t* nnz,
+                               int nnz_count,
+                               uint8_t* out_a1,
+                               int shift) {
+#if defined(__ARM_FEATURE_DOTPROD)
+  int32x4_t acc[16];
+  for (int k = 0; k < 16; ++k) acc[k] = vld1q_s32(biases + k * 4);
+  const auto* in32 = reinterpret_cast<const uint32_t*>(input);
+  for (int idx = 0; idx < nnz_count; ++idx) {
+    const int c = nnz[idx];
+    const int8x16_t in_val = vreinterpretq_s8_u32(vdupq_n_u32(in32[c]));
+    const int8_t* col = transposed_weights + static_cast<size_t>(c) * 256;
+    for (int k = 0; k < 16; ++k) {
+      acc[k] = vdotq_s32(acc[k], in_val, vld1q_s8(col + k * 16));
+    }
+  }
+  alignas(16) int32_t tmp[64];
+  for (int k = 0; k < 16; ++k) vst1q_s32(tmp + k * 4, acc[k]);
+  ClippedRelu32(tmp, out_a1, 64, shift);
+#else
+  reference::AffineSparse64Relu(transposed_weights, biases, input, nnz, nnz_count, out_a1, shift);
+#endif
+}
+
 inline void AffineSparse32(const int8_t* transposed_weights,
                            const int32_t* biases,
                            const uint8_t* input,
@@ -876,9 +1153,12 @@ using reference::AddRow;
 using reference::Affine;
 using reference::AffineSparse32;
 using reference::AffineSparse32Relu;
+using reference::AffineSparse64Relu;
 using reference::ClippedRelu;
 using reference::ClippedRelu32;
 using reference::ClippedReluWithNnz;
+using reference::PairwiseRelu;
+using reference::PairwiseReluWithNnz;
 using reference::RefreshRows;
 using reference::SubRow;
 using reference::UpdateSub2Add2;
