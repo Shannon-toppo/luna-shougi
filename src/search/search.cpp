@@ -198,20 +198,19 @@ constexpr int kLmrHistoryDivisor = 12288;
 constexpr int kSingularMinDepth = 8;
 constexpr int kSingularMarginPerDepth = 4;
 
-// Reduction table, in plies, indexed by depth and move number. The shape is
-// the one every engine has converged on: logarithmic in both, so a deep node
-// reduces more than a shallow one and the tail of a long move list is cut
-// harder than its head.
+// Reduction table, in 1/1024-ply fixed point, indexed by depth and move number.
+// Fractional precision preserves the logarithmic curve and lets continuous
+// quiet-history adjustments take effect without integer truncation to zero.
 constexpr int kReductionDepths = kMaxDepth + 1;
-constexpr int kReductionMoves = 64;
+constexpr int kReductionMoves = 128;
 
-const std::array<std::array<uint8_t, kReductionMoves>, kReductionDepths>& Reductions() {
+const std::array<std::array<uint16_t, kReductionMoves>, kReductionDepths>& Reductions() {
   static const auto table = [] {
-    std::array<std::array<uint8_t, kReductionMoves>, kReductionDepths> t{};
+    std::array<std::array<uint16_t, kReductionMoves>, kReductionDepths> t{};
     for (int depth = 1; depth < kReductionDepths; ++depth) {
       for (int move = 1; move < kReductionMoves; ++move) {
         const double r = 0.75 + std::log(depth) * std::log(move) / 2.25;
-        t[depth][move] = static_cast<uint8_t>(r);
+        t[depth][move] = static_cast<uint16_t>(std::lround(r * 1024.0));
       }
     }
     return t;
@@ -219,7 +218,7 @@ const std::array<std::array<uint8_t, kReductionMoves>, kReductionDepths>& Reduct
   return table;
 }
 
-int Reduction(int depth, int move_index) {
+int Reduction1024(int depth, int move_index) {
   const int d = std::clamp(depth, 0, kReductionDepths - 1);
   const int m = std::clamp(move_index, 0, kReductionMoves - 1);
   return Reductions()[d][m];
@@ -949,14 +948,14 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       } else {
         int reduction = 0;
         if (quiet && depth >= 3 && i >= 2 + (pv_node ? 1 : 0)) {
-          reduction = Reduction(depth, i);
-          if (pv_node) --reduction;
-          if (cut_node) ++reduction;
-          if (tt_capture) ++reduction;
-          if (is_killer_or_cm) --reduction;
-          if (gives_check) --reduction;
-          reduction -= std::clamp(quiet_hist / kLmrHistoryDivisor, -2, 2);
-          reduction = std::clamp(reduction, 0, std::max(child_depth - 1, 0));
+          int r = Reduction1024(depth, i);
+          if (pv_node) r -= 1024;
+          if (cut_node) r += 1024;
+          if (tt_capture) r += 1024;
+          if (is_killer_or_cm) r -= 1024;
+          if (gives_check) r -= 1024;
+          r -= std::clamp((quiet_hist * 1024) / kLmrHistoryDivisor, -2048, 2048);
+          reduction = std::clamp(r / 1024, 0, std::max(child_depth - 1, 0));
         }
 
         score = -AlphaBeta(child_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
@@ -1249,16 +1248,16 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     } else {
       int reduction = 0;
       if (quiet && depth >= kLmrMinDepth && move_index >= 1 + (pv_node ? 1 : 0)) {
-        reduction = Reduction(depth, move_index);
-        if (pv_node) --reduction;
-        if (cut_node) ++reduction;
-        if (prune_ok && !improving) ++reduction;
-        if (tt_capture) ++reduction;
-        if (is_killer_or_cm) --reduction;
-        if (gives_check) --reduction;
-        reduction -= std::clamp(quiet_hist / kLmrHistoryDivisor, -2, 2);
+        int r = Reduction1024(depth, move_index);
+        if (pv_node) r -= 1024;
+        if (cut_node) r += 1024;
+        if (prune_ok && !improving) r += 1024;
+        if (tt_capture) r += 1024;
+        if (is_killer_or_cm) r -= 1024;
+        if (gives_check) r -= 1024;
+        r -= std::clamp((quiet_hist * 1024) / kLmrHistoryDivisor, -2048, 2048);
         const int max_reduction = (depth == 2) ? 1 : std::max(child_depth - 1, 0);
-        reduction = std::clamp(reduction, 0, max_reduction);
+        reduction = std::clamp(r / 1024, 0, max_reduction);
       }
 
       score = -AlphaBeta(child_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
