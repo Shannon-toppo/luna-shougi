@@ -272,12 +272,20 @@ class Network {
   void PrepareSparseWeights();
 
  private:
+  using PropagateFn = int (Network::*)(const Accumulator&, Color) const;
+
   template <int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
-  int PropagateShape(const Accumulator& acc, Color side_to_move) const;
+  int PropagateSparseShape(const Accumulator& acc, Color side_to_move) const;
+
+  template <int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
+  int PropagateDenseShape(const Accumulator& acc, Color side_to_move) const;
+
+  void UpdateDispatch();
 
   Weights weights_;
   bool loaded_ = false;
   bool sparse_ready_ = false;
+  PropagateFn propagate_fn_ = &Network::PropagateDenseShape<32, 32, false, false>;
 };
 
 }  // namespace luna::nnue

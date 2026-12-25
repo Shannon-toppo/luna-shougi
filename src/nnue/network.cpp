@@ -70,6 +70,7 @@ Weights& Network::Parameters() {
   if (!weights_.Allocated()) weights_.Allocate();
   loaded_ = true;
   sparse_ready_ = false;
+  UpdateDispatch();
   return weights_;
 }
 
@@ -80,6 +81,7 @@ Weights& Network::Parameters(int l1_out, int l2_out, uint32_t arch_flags) {
   }
   loaded_ = true;
   sparse_ready_ = false;
+  UpdateDispatch();
   return weights_;
 }
 
@@ -101,6 +103,7 @@ void Network::PrepareSparseWeights() {
     }
   }
   sparse_ready_ = true;
+  UpdateDispatch();
 }
 
 bool Network::ReadFrom(std::istream& in, std::string& error) {
@@ -234,47 +237,54 @@ void Network::Refresh(Accumulator& acc,
               kTransformedDim);
 }
 
+namespace {
+
+inline int ClampEvalScore(int32_t out) {
+  const int score = out / kFvScale;
+  if (score > kMaxEvalScore) return kMaxEvalScore;
+  if (score < -kMaxEvalScore) return -kMaxEvalScore;
+  return score;
+}
+
+}  // namespace
+
 template <int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
-int Network::PropagateShape(const Accumulator& acc, Color side_to_move) const {
+int Network::PropagateSparseShape(const Accumulator& acc, Color side_to_move) const {
   constexpr int kEffL1In = Pairwise ? kTransformedDim : kL1In;
   constexpr int kEffL3In = SkipL1 ? (L2OutDim + L1OutDim) : L2OutDim;
+  const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
+
+#if defined(LUNA_NNUE_NEON) && defined(__ARM_FEATURE_DOTPROD)
+  if constexpr ((kEffL1In / 4) <= 256 && (kTransformedDim % 64) == 0) {
+    const int16_t* stm_half = acc.half[side_to_move].data();
+    const int16_t* opp_half = acc.half[Opponent(side_to_move)].data();
+    const int32_t out =
+        PropagateFusedNeonDotprod<kTransformedDim, L1OutDim, L2OutDim, Pairwise, SkipL1>(
+            stm_half, opp_half, weights_.l1_weight_sparse.data(), weights_.l1_bias.data(),
+            weights_.l2_weight.data(), weights_.l2_bias.data(), weights_.l3_weight.data(),
+            weights_.l3_bias.data()[0], l1_scale_bits);
+    return ClampEvalScore(out);
+  }
+#endif
 
   // The side to move goes first, always. The network is trained that way, and
   // it is the only thing that tells it whose turn it is.
   alignas(kSimdAlignment) std::array<uint8_t, kEffL1In> input;
   alignas(kSimdAlignment) std::array<uint8_t, L1OutDim> a1;
-  const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
-
-  if (sparse_ready_) {
-    uint16_t nnz[kEffL1In / 4];
-    const int nnz_count =
-        Pairwise ? PairwiseReluWithNnz(acc.half[side_to_move].data(),
-                                       acc.half[Opponent(side_to_move)].data(), input.data(), nnz,
-                                       kTransformedDim)
-                 : ClippedReluWithNnz(acc.half[side_to_move].data(),
-                                      acc.half[Opponent(side_to_move)].data(), input.data(), nnz,
-                                      kTransformedDim);
-    if constexpr (L1OutDim == 32) {
-      AffineSparse32Relu(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
-                         nnz, nnz_count, a1.data(), l1_scale_bits);
-    } else if constexpr (L1OutDim == 64) {
-      AffineSparse64Relu(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
-                         nnz, nnz_count, a1.data(), l1_scale_bits);
-    }
-  } else {
-    if constexpr (Pairwise) {
-      constexpr int kPairDim = kTransformedDim / 2;
-      PairwiseRelu(acc.half[side_to_move].data(), input.data(), kPairDim);
-      PairwiseRelu(acc.half[Opponent(side_to_move)].data(), input.data() + kPairDim, kPairDim);
-    } else {
-      ClippedRelu(acc.half[side_to_move].data(), input.data(), kTransformedDim);
-      ClippedRelu(acc.half[Opponent(side_to_move)].data(), input.data() + kTransformedDim,
-                  kTransformedDim);
-    }
-    alignas(kSimdAlignment) std::array<int32_t, L1OutDim> l1;
-    Affine(weights_.l1_weight.data(), weights_.l1_bias.data(), input.data(), l1.data(), kEffL1In,
-           L1OutDim);
-    ClippedRelu32(l1.data(), a1.data(), L1OutDim, l1_scale_bits);
+  uint16_t nnz[kEffL1In / 4];
+  const int nnz_count =
+      Pairwise ? PairwiseReluWithNnz(acc.half[side_to_move].data(),
+                                     acc.half[Opponent(side_to_move)].data(), input.data(), nnz,
+                                     kTransformedDim)
+               : ClippedReluWithNnz(acc.half[side_to_move].data(),
+                                    acc.half[Opponent(side_to_move)].data(), input.data(), nnz,
+                                    kTransformedDim);
+  if constexpr (L1OutDim == 32) {
+    AffineSparse32Relu(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
+                       nnz, nnz_count, a1.data(), l1_scale_bits);
+  } else if constexpr (L1OutDim == 64) {
+    AffineSparse64Relu(weights_.l1_weight_sparse.data(), weights_.l1_bias.data(), input.data(),
+                       nnz, nnz_count, a1.data(), l1_scale_bits);
   }
 
   alignas(kSimdAlignment) std::array<int32_t, L2OutDim> l2;
@@ -288,37 +298,96 @@ int Network::PropagateShape(const Accumulator& acc, Color side_to_move) const {
 
   int32_t out = 0;
   Affine(weights_.l3_weight.data(), weights_.l3_bias.data(), a2.data(), &out, kEffL3In, 1);
-
-  const int score = out / kFvScale;
-  if (score > kMaxEvalScore) return kMaxEvalScore;
-  if (score < -kMaxEvalScore) return -kMaxEvalScore;
-  return score;
+  return ClampEvalScore(out);
 }
 
-int Network::Propagate(const Accumulator& acc, Color side_to_move) const {
+template <int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
+int Network::PropagateDenseShape(const Accumulator& acc, Color side_to_move) const {
+  constexpr int kEffL1In = Pairwise ? kTransformedDim : kL1In;
+  constexpr int kEffL3In = SkipL1 ? (L2OutDim + L1OutDim) : L2OutDim;
+
+  alignas(kSimdAlignment) std::array<uint8_t, kEffL1In> input;
+  alignas(kSimdAlignment) std::array<uint8_t, L1OutDim> a1;
+  const int l1_scale_bits = kL1WeightScaleBits[weights_.scale_generation];
+
+  if constexpr (Pairwise) {
+    constexpr int kPairDim = kTransformedDim / 2;
+    PairwiseRelu(acc.half[side_to_move].data(), input.data(), kPairDim);
+    PairwiseRelu(acc.half[Opponent(side_to_move)].data(), input.data() + kPairDim, kPairDim);
+  } else {
+    ClippedRelu(acc.half[side_to_move].data(), input.data(), kTransformedDim);
+    ClippedRelu(acc.half[Opponent(side_to_move)].data(), input.data() + kTransformedDim,
+                kTransformedDim);
+  }
+  alignas(kSimdAlignment) std::array<int32_t, L1OutDim> l1;
+  Affine(weights_.l1_weight.data(), weights_.l1_bias.data(), input.data(), l1.data(), kEffL1In,
+         L1OutDim);
+  ClippedRelu32(l1.data(), a1.data(), L1OutDim, l1_scale_bits);
+
+  alignas(kSimdAlignment) std::array<int32_t, L2OutDim> l2;
+  Affine(weights_.l2_weight.data(), weights_.l2_bias.data(), a1.data(), l2.data(), L1OutDim,
+         L2OutDim);
+  alignas(kSimdAlignment) std::array<uint8_t, kEffL3In> a2;
+  ClippedRelu32(l2.data(), a2.data(), L2OutDim, kWeightScaleBits);
+  if constexpr (SkipL1) {
+    std::memcpy(a2.data() + L2OutDim, a1.data(), L1OutDim);
+  }
+
+  int32_t out = 0;
+  Affine(weights_.l3_weight.data(), weights_.l3_bias.data(), a2.data(), &out, kEffL3In, 1);
+  return ClampEvalScore(out);
+}
+
+void Network::UpdateDispatch() {
   const uint32_t key = (weights_.l1_out == 64 ? 1u : 0u) |
                        (weights_.l2_out == 64 ? 2u : 0u) |
                        (weights_.PairwiseFt() ? 4u : 0u) |
                        (weights_.SkipL1() ? 8u : 0u);
-  switch (key) {
-    case 0:  return PropagateShape<32, 32, false, false>(acc, side_to_move);
-    case 1:  return PropagateShape<64, 32, false, false>(acc, side_to_move);
-    case 2:  return PropagateShape<32, 64, false, false>(acc, side_to_move);
-    case 3:  return PropagateShape<64, 64, false, false>(acc, side_to_move);
-    case 4:  return PropagateShape<32, 32, true,  false>(acc, side_to_move);
-    case 5:  return PropagateShape<64, 32, true,  false>(acc, side_to_move);
-    case 6:  return PropagateShape<32, 64, true,  false>(acc, side_to_move);
-    case 7:  return PropagateShape<64, 64, true,  false>(acc, side_to_move);
-    case 8:  return PropagateShape<32, 32, false, true >(acc, side_to_move);
-    case 9:  return PropagateShape<64, 32, false, true >(acc, side_to_move);
-    case 10: return PropagateShape<32, 64, false, true >(acc, side_to_move);
-    case 11: return PropagateShape<64, 64, false, true >(acc, side_to_move);
-    case 12: return PropagateShape<32, 32, true,  true >(acc, side_to_move);
-    case 13: return PropagateShape<64, 32, true,  true >(acc, side_to_move);
-    case 14: return PropagateShape<32, 64, true,  true >(acc, side_to_move);
-    case 15: return PropagateShape<64, 64, true,  true >(acc, side_to_move);
-    default: return PropagateShape<32, 32, false, false>(acc, side_to_move);
+  if (sparse_ready_) {
+    static constexpr std::array<PropagateFn, 16> kSparseTable = {
+        &Network::PropagateSparseShape<32, 32, false, false>,
+        &Network::PropagateSparseShape<64, 32, false, false>,
+        &Network::PropagateSparseShape<32, 64, false, false>,
+        &Network::PropagateSparseShape<64, 64, false, false>,
+        &Network::PropagateSparseShape<32, 32, true, false>,
+        &Network::PropagateSparseShape<64, 32, true, false>,
+        &Network::PropagateSparseShape<32, 64, true, false>,
+        &Network::PropagateSparseShape<64, 64, true, false>,
+        &Network::PropagateSparseShape<32, 32, false, true>,
+        &Network::PropagateSparseShape<64, 32, false, true>,
+        &Network::PropagateSparseShape<32, 64, false, true>,
+        &Network::PropagateSparseShape<64, 64, false, true>,
+        &Network::PropagateSparseShape<32, 32, true, true>,
+        &Network::PropagateSparseShape<64, 32, true, true>,
+        &Network::PropagateSparseShape<32, 64, true, true>,
+        &Network::PropagateSparseShape<64, 64, true, true>,
+    };
+    propagate_fn_ = kSparseTable[key];
+  } else {
+    static constexpr std::array<PropagateFn, 16> kDenseTable = {
+        &Network::PropagateDenseShape<32, 32, false, false>,
+        &Network::PropagateDenseShape<64, 32, false, false>,
+        &Network::PropagateDenseShape<32, 64, false, false>,
+        &Network::PropagateDenseShape<64, 64, false, false>,
+        &Network::PropagateDenseShape<32, 32, true, false>,
+        &Network::PropagateDenseShape<64, 32, true, false>,
+        &Network::PropagateDenseShape<32, 64, true, false>,
+        &Network::PropagateDenseShape<64, 64, true, false>,
+        &Network::PropagateDenseShape<32, 32, false, true>,
+        &Network::PropagateDenseShape<64, 32, false, true>,
+        &Network::PropagateDenseShape<32, 64, false, true>,
+        &Network::PropagateDenseShape<64, 64, false, true>,
+        &Network::PropagateDenseShape<32, 32, true, true>,
+        &Network::PropagateDenseShape<64, 32, true, true>,
+        &Network::PropagateDenseShape<32, 64, true, true>,
+        &Network::PropagateDenseShape<64, 64, true, true>,
+    };
+    propagate_fn_ = kDenseTable[key];
   }
+}
+
+int Network::Propagate(const Accumulator& acc, Color side_to_move) const {
+  return (this->*propagate_fn_)(acc, side_to_move);
 }
 
 }  // namespace luna::nnue

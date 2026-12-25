@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 // The kernels NNUE inference spends all its time in, in a scalar version
 // that is always available and vector versions for AVX-512 VNNI, AVX2, and NEON.
@@ -960,13 +962,92 @@ inline void RefreshRows(int16_t* half,
   }
 }
 
+namespace detail {
+
+// 256-entry lookup table mapping an 8-bit non-zero chunk mask to up to 8
+// packed uint8_t relative chunk offsets (0..7) and their population count.
+struct alignas(64) NnzLut8 {
+  uint8_t indices[256][8];
+  uint8_t popcnt[256];
+};
+
+constexpr NnzLut8 BuildNnzLut8() {
+  NnzLut8 lut{};
+  for (int m = 0; m < 256; ++m) {
+    int c = 0;
+    for (int b = 0; b < 8; ++b) {
+      if ((m >> b) & 1) lut.indices[m][c++] = static_cast<uint8_t>(b);
+    }
+    lut.popcnt[m] = static_cast<uint8_t>(c);
+    while (c < 8) lut.indices[m][c++] = 0;
+  }
+  return lut;
+}
+
+alignas(64) inline constexpr NnzLut8 kNnzLut8 = BuildNnzLut8();
+
+// Extracts an 8-bit mask of non-zero 4-byte chunks across two 16-byte vectors
+// (chunks 0..3 in v0, chunks 4..7 in v1) without horizontal NEON reductions.
+inline uint32_t Mask8NonZero(uint8x16_t v0, uint8x16_t v1) {
+  const uint32x4_t nz0 = vtstq_u32(vreinterpretq_u32_u8(v0), vreinterpretq_u32_u8(v0));
+  const uint32x4_t nz1 = vtstq_u32(vreinterpretq_u32_u8(v1), vreinterpretq_u32_u8(v1));
+  const uint8x8_t m8 = vmovn_u16(vcombine_u16(vmovn_u32(nz0), vmovn_u32(nz1)));
+  const uint64_t bits = vget_lane_u64(vreinterpret_u64_u8(m8), 0) & 0x0101010101010101ULL;
+  return static_cast<uint32_t>((bits * 0x0102040810204080ULL) >> 56);
+}
+
+inline uint8x16_t ClippedRelu16(const int16_t* in, int8x16_t zero) {
+  const int8x16_t packed =
+      vcombine_s8(vqmovn_s16(vld1q_s16(in)), vqmovn_s16(vld1q_s16(in + 8)));
+  return vreinterpretq_u8_s8(vmaxq_s8(packed, zero));
+}
+
+inline uint8x16_t PairwiseRelu16(const int16_t* in, int pair_dim, int8x16_t zero) {
+  const uint8x16_t ua = ClippedRelu16(in, zero);
+  const uint8x16_t ub = ClippedRelu16(in + pair_dim, zero);
+  const uint8x8_t lo = vshrn_n_u16(vmull_u8(vget_low_u8(ua), vget_low_u8(ub)), 7);
+  const uint8x8_t hi = vshrn_n_u16(vmull_high_u8(ua, ub), 7);
+  return vcombine_u8(lo, hi);
+}
+
+template <int Shift>
+inline int8x16_t Relu32From4Regs(int32x4_t v0, int32x4_t v1, int32x4_t v2, int32x4_t v3) {
+  const int16x8_t h0 = vcombine_s16(vqshrn_n_s32(v0, Shift), vqshrn_n_s32(v1, Shift));
+  const int16x8_t h1 = vcombine_s16(vqshrn_n_s32(v2, Shift), vqshrn_n_s32(v3, Shift));
+  return vmaxq_s8(vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)), vdupq_n_s8(0));
+}
+
+inline void StoreNnz16(uint16_t* nnz, int& count, int max_chunks, uint32_t mask, int base_chunk) {
+  const int n = kNnzLut8.popcnt[mask];
+  if (count + 8 <= max_chunks) {
+    const uint16x8_t rel = vmovl_u8(vld1_u8(kNnzLut8.indices[mask]));
+    vst1q_u16(nnz + count, vaddq_u16(rel, vdupq_n_u16(static_cast<uint16_t>(base_chunk))));
+    count += n;
+  } else {
+    for (int k = 0; k < n; ++k) {
+      nnz[count++] = static_cast<uint16_t>(base_chunk + kNnzLut8.indices[mask][k]);
+    }
+  }
+}
+
+#if defined(__ARM_FEATURE_DOTPROD)
+inline int32x4_t Dot4(int32x4_t acc, int8x16_t a, int8x16_t b) {
+  return vdotq_s32(acc, a, b);
+}
+#else
+inline int32x4_t Dot4(int32x4_t acc, int8x16_t a, int8x16_t b) {
+  acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+  return vpadalq_s16(acc, vmull_s8(vget_high_s8(a), vget_high_s8(b)));
+}
+#endif
+
+}  // namespace detail
+
 inline void ClippedRelu(const int16_t* in, uint8_t* out, int dim) {
   const int8x16_t zero = vdupq_n_s8(0);
   int i = 0;
   for (; i + 16 <= dim; i += 16) {
-    const int8x16_t packed =
-        vcombine_s8(vqmovn_s16(vld1q_s16(in + i)), vqmovn_s16(vld1q_s16(in + i + 8)));
-    vst1q_u8(out + i, vreinterpretq_u8_s8(vmaxq_s8(packed, zero)));
+    vst1q_u8(out + i, detail::ClippedRelu16(in + i, zero));
   }
   for (; i < dim; ++i) {
     const int v = in[i];
@@ -979,26 +1060,68 @@ inline int ClippedReluWithNnz(const int16_t* in0,
                               uint8_t* out,
                               uint16_t* nnz,
                               int half_dim) {
-  ClippedRelu(in0, out, half_dim);
-  ClippedRelu(in1, out + half_dim, half_dim);
-  const auto* in32 = reinterpret_cast<const uint32_t*>(out);
-  const int chunks = (2 * half_dim) / 4;
+  const int8x16_t zero = vdupq_n_s8(0);
+  const int max_chunks = (2 * half_dim) / 4;
   int count = 0;
-  for (int c = 0; c < chunks; ++c) {
-    if (in32[c] != 0) nnz[count++] = static_cast<uint16_t>(c);
-  }
+  auto process_half = [&](const int16_t* src, uint8_t* dst, int base_chunk) {
+    int i = 0;
+    for (; i + 32 <= half_dim; i += 32) {
+      const uint8x16_t v0 = detail::ClippedRelu16(src + i, zero);
+      const uint8x16_t v1 = detail::ClippedRelu16(src + i + 16, zero);
+      vst1q_u8(dst + i, v0);
+      vst1q_u8(dst + i + 16, v1);
+      const uint32_t mask = detail::Mask8NonZero(v0, v1);
+      detail::StoreNnz16(nnz, count, max_chunks, mask, base_chunk + (i >> 2));
+    }
+    for (; i < half_dim; ++i) {
+      const int v = src[i];
+      dst[i] = static_cast<uint8_t>(v < 0 ? 0 : (v > 127 ? 127 : v));
+    }
+    for (int c = (i & ~31) / 4; c < half_dim / 4; ++c) {
+      if ((dst[4 * c] | dst[4 * c + 1] | dst[4 * c + 2] | dst[4 * c + 3]) != 0) {
+        nnz[count++] = static_cast<uint16_t>(base_chunk + c);
+      }
+    }
+  };
+  process_half(in0, out, 0);
+  process_half(in1, out + half_dim, half_dim >> 2);
+  return count;
+}
+
+// Branchless single-pass ClippedReLU + uint8_t NNZ extraction.
+// Requires half_dim % 32 == 0, (2 * half_dim) / 4 <= 256, and nnz padded by +8 bytes.
+inline int ClippedReluWithNnzU8(const int16_t* __restrict in0,
+                                const int16_t* __restrict in1,
+                                uint8_t* __restrict out,
+                                uint8_t* __restrict nnz,
+                                int half_dim) {
+  const int8x16_t zero = vdupq_n_s8(0);
+  int count = 0;
+  auto process_half = [&](const int16_t* __restrict src, uint8_t* __restrict dst,
+                          uint8_t base_chunk) {
+    uint8x8_t base_vec = vdup_n_u8(base_chunk);
+    const uint8x8_t step8 = vdup_n_u8(8);
+    for (int i = 0; i < half_dim; i += 32) {
+      const uint8x16_t v0 = detail::ClippedRelu16(src + i, zero);
+      const uint8x16_t v1 = detail::ClippedRelu16(src + i + 16, zero);
+      vst1q_u8(dst + i, v0);
+      vst1q_u8(dst + i + 16, v1);
+      const uint32_t mask = detail::Mask8NonZero(v0, v1);
+      vst1_u8(nnz + count, vadd_u8(vld1_u8(detail::kNnzLut8.indices[mask]), base_vec));
+      count += detail::kNnzLut8.popcnt[mask];
+      base_vec = vadd_u8(base_vec, step8);
+    }
+  };
+  process_half(in0, out, 0);
+  process_half(in1, out + half_dim, static_cast<uint8_t>(half_dim >> 2));
   return count;
 }
 
 inline void PairwiseRelu(const int16_t* in, uint8_t* out, int pair_dim) {
-  const int16x8_t zero = vdupq_n_s16(0);
-  const int16x8_t v127 = vdupq_n_s16(127);
+  const int8x16_t zero = vdupq_n_s8(0);
   int i = 0;
-  for (; i + 8 <= pair_dim; i += 8) {
-    const int16x8_t a = vminq_s16(vmaxq_s16(vld1q_s16(in + i), zero), v127);
-    const int16x8_t b = vminq_s16(vmaxq_s16(vld1q_s16(in + pair_dim + i), zero), v127);
-    const uint16x8_t prod = vshrq_n_u16(vreinterpretq_u16_s16(vmulq_s16(a, b)), 7);
-    vst1_u8(out + i, vqmovn_u16(prod));
+  for (; i + 16 <= pair_dim; i += 16) {
+    vst1q_u8(out + i, detail::PairwiseRelu16(in + i, pair_dim, zero));
   }
   for (; i < pair_dim; ++i) {
     const int a = in[i] < 0 ? 0 : (in[i] > 127 ? 127 : in[i]);
@@ -1013,28 +1136,92 @@ inline int PairwiseReluWithNnz(const int16_t* in0,
                                uint16_t* nnz,
                                int half_dim) {
   const int pair_dim = half_dim / 2;
-  PairwiseRelu(in0, out, pair_dim);
-  PairwiseRelu(in1, out + pair_dim, pair_dim);
-  const auto* in32 = reinterpret_cast<const uint32_t*>(out);
-  const int chunks = (2 * pair_dim) / 4;
+  const int8x16_t zero = vdupq_n_s8(0);
+  const int max_chunks = (2 * pair_dim) / 4;
   int count = 0;
-  for (int c = 0; c < chunks; ++c) {
-    if (in32[c] != 0) nnz[count++] = static_cast<uint16_t>(c);
-  }
+  auto process_half = [&](const int16_t* src, uint8_t* dst, int base_chunk) {
+    int i = 0;
+    for (; i + 32 <= pair_dim; i += 32) {
+      const uint8x16_t v0 = detail::PairwiseRelu16(src + i, pair_dim, zero);
+      const uint8x16_t v1 = detail::PairwiseRelu16(src + i + 16, pair_dim, zero);
+      vst1q_u8(dst + i, v0);
+      vst1q_u8(dst + i + 16, v1);
+      const uint32_t mask = detail::Mask8NonZero(v0, v1);
+      detail::StoreNnz16(nnz, count, max_chunks, mask, base_chunk + (i >> 2));
+    }
+    for (; i < pair_dim; ++i) {
+      const int a = src[i] < 0 ? 0 : (src[i] > 127 ? 127 : src[i]);
+      const int b = src[pair_dim + i] < 0 ? 0 : (src[pair_dim + i] > 127 ? 127 : src[pair_dim + i]);
+      dst[i] = static_cast<uint8_t>((a * b) >> 7);
+    }
+    for (int c = (i & ~31) / 4; c < pair_dim / 4; ++c) {
+      if ((dst[4 * c] | dst[4 * c + 1] | dst[4 * c + 2] | dst[4 * c + 3]) != 0) {
+        nnz[count++] = static_cast<uint16_t>(base_chunk + c);
+      }
+    }
+  };
+  process_half(in0, out, 0);
+  process_half(in1, out + pair_dim, pair_dim >> 2);
+  return count;
+}
+
+// Branchless single-pass PairwiseReLU + uint8_t NNZ extraction.
+// Requires (half_dim / 2) % 32 == 0, half_dim / 4 <= 256, and nnz padded by +8 bytes.
+inline int PairwiseReluWithNnzU8(const int16_t* __restrict in0,
+                                 const int16_t* __restrict in1,
+                                 uint8_t* __restrict out,
+                                 uint8_t* __restrict nnz,
+                                 int half_dim) {
+  const int pair_dim = half_dim / 2;
+  const int8x16_t zero = vdupq_n_s8(0);
+  int count = 0;
+  auto process_half = [&](const int16_t* __restrict src, uint8_t* __restrict dst,
+                          uint8_t base_chunk) {
+    uint8x8_t base_vec = vdup_n_u8(base_chunk);
+    const uint8x8_t step8 = vdup_n_u8(8);
+    for (int i = 0; i < pair_dim; i += 32) {
+      const uint8x16_t v0 = detail::PairwiseRelu16(src + i, pair_dim, zero);
+      const uint8x16_t v1 = detail::PairwiseRelu16(src + i + 16, pair_dim, zero);
+      vst1q_u8(dst + i, v0);
+      vst1q_u8(dst + i + 16, v1);
+      const uint32_t mask = detail::Mask8NonZero(v0, v1);
+      vst1_u8(nnz + count, vadd_u8(vld1_u8(detail::kNnzLut8.indices[mask]), base_vec));
+      count += detail::kNnzLut8.popcnt[mask];
+      base_vec = vadd_u8(base_vec, step8);
+    }
+  };
+  process_half(in0, out, 0);
+  process_half(in1, out + pair_dim, static_cast<uint8_t>(pair_dim >> 2));
   return count;
 }
 
 inline void ClippedRelu32(const int32_t* in, uint8_t* out, int dim, int shift) {
-  const int8x16_t zero = vdupq_n_s8(0);
-  const int32x4_t neg_shift = vdupq_n_s32(-shift);
   int i = 0;
-  for (; i + 16 <= dim; i += 16) {
-    const int16x8_t p0 = vcombine_s16(vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 0), neg_shift)),
-                                      vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 4), neg_shift)));
-    const int16x8_t p1 = vcombine_s16(vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 8), neg_shift)),
-                                      vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 12), neg_shift)));
-    const int8x16_t packed = vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
-    vst1q_u8(out + i, vreinterpretq_u8_s8(vmaxq_s8(packed, zero)));
+  if (shift == 6) {
+    for (; i + 16 <= dim; i += 16) {
+      const int8x16_t v = detail::Relu32From4Regs<6>(
+          vld1q_s32(in + i + 0), vld1q_s32(in + i + 4), vld1q_s32(in + i + 8),
+          vld1q_s32(in + i + 12));
+      vst1q_u8(out + i, vreinterpretq_u8_s8(v));
+    }
+  } else if (shift == 7) {
+    for (; i + 16 <= dim; i += 16) {
+      const int8x16_t v = detail::Relu32From4Regs<7>(
+          vld1q_s32(in + i + 0), vld1q_s32(in + i + 4), vld1q_s32(in + i + 8),
+          vld1q_s32(in + i + 12));
+      vst1q_u8(out + i, vreinterpretq_u8_s8(v));
+    }
+  } else {
+    const int8x16_t zero = vdupq_n_s8(0);
+    const int32x4_t neg_shift = vdupq_n_s32(-shift);
+    for (; i + 16 <= dim; i += 16) {
+      const int16x8_t p0 = vcombine_s16(vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 0), neg_shift)),
+                                        vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 4), neg_shift)));
+      const int16x8_t p1 = vcombine_s16(vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 8), neg_shift)),
+                                        vqmovn_s32(vshlq_s32(vld1q_s32(in + i + 12), neg_shift)));
+      const int8x16_t packed = vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1));
+      vst1q_u8(out + i, vreinterpretq_u8_s8(vmaxq_s8(packed, zero)));
+    }
   }
   for (; i < dim; ++i) {
     const int32_t v = in[i] >> shift;
@@ -1048,25 +1235,187 @@ inline void Affine(const int8_t* weights,
                    int32_t* output,
                    int in_dim,
                    int out_dim) {
-  for (int o = 0; o < out_dim; ++o) {
-    const int8_t* row = weights + static_cast<size_t>(o) * in_dim;
-    int32x4_t acc = vdupq_n_s32(0);
-    int i = 0;
-    for (; i + 16 <= in_dim; i += 16) {
-      const int8x16_t a = vld1q_s8(reinterpret_cast<const int8_t*>(input + i));
-      const int8x16_t b = vld1q_s8(row + i);
-#if defined(__ARM_FEATURE_DOTPROD)
-      acc = vdotq_s32(acc, a, b);
-#else
-      acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
-      acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(a), vget_high_s8(b)));
-#endif
+  int o = 0;
+  if ((in_dim & 15) == 0) {
+    for (; o + 4 <= out_dim; o += 4) {
+      const int8_t* r0 = weights + static_cast<size_t>(o + 0) * in_dim;
+      const int8_t* r1 = weights + static_cast<size_t>(o + 1) * in_dim;
+      const int8_t* r2 = weights + static_cast<size_t>(o + 2) * in_dim;
+      const int8_t* r3 = weights + static_cast<size_t>(o + 3) * in_dim;
+      int32x4_t a0 = vdupq_n_s32(0);
+      int32x4_t a1 = vdupq_n_s32(0);
+      int32x4_t a2 = vdupq_n_s32(0);
+      int32x4_t a3 = vdupq_n_s32(0);
+      for (int i = 0; i < in_dim; i += 16) {
+        const int8x16_t in_v = vld1q_s8(reinterpret_cast<const int8_t*>(input + i));
+        a0 = detail::Dot4(a0, in_v, vld1q_s8(r0 + i));
+        a1 = detail::Dot4(a1, in_v, vld1q_s8(r1 + i));
+        a2 = detail::Dot4(a2, in_v, vld1q_s8(r2 + i));
+        a3 = detail::Dot4(a3, in_v, vld1q_s8(r3 + i));
+      }
+      const int32x4_t sums = vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+      vst1q_s32(output + o, vaddq_s32(sums, vld1q_s32(biases + o)));
     }
-    int32_t sum = biases[o] + vaddvq_s32(acc);
+  }
+
+  for (; o < out_dim; ++o) {
+    const int8_t* row = weights + static_cast<size_t>(o) * in_dim;
+    int32x4_t acc0 = vdupq_n_s32(0);
+    int32x4_t acc1 = vdupq_n_s32(0);
+    int i = 0;
+    for (; i + 32 <= in_dim; i += 32) {
+      acc0 = detail::Dot4(acc0, vld1q_s8(reinterpret_cast<const int8_t*>(input + i)),
+                          vld1q_s8(row + i));
+      acc1 = detail::Dot4(acc1, vld1q_s8(reinterpret_cast<const int8_t*>(input + i + 16)),
+                          vld1q_s8(row + i + 16));
+    }
+    for (; i + 16 <= in_dim; i += 16) {
+      acc0 = detail::Dot4(acc0, vld1q_s8(reinterpret_cast<const int8_t*>(input + i)),
+                          vld1q_s8(row + i));
+    }
+    int32_t sum = biases[o] + vaddvq_s32(vaddq_s32(acc0, acc1));
     for (; i < in_dim; ++i) sum += row[i] * input[i];
     output[o] = sum;
   }
 }
+
+#if defined(__ARM_FEATURE_DOTPROD)
+#if defined(__GNUC__) || defined(__clang__)
+#define LUNA_NEON_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#define LUNA_NEON_ALWAYS_INLINE inline
+#endif
+
+namespace detail {
+
+template <int kAccCount, typename IndexT>
+LUNA_NEON_ALWAYS_INLINE std::array<int32x4_t, kAccCount> AccumulateSparseL1(
+    const int8_t* __restrict transposed_weights,
+    const int32_t* __restrict biases,
+    const uint32_t* __restrict in32,
+    const IndexT* __restrict nnz,
+    int nnz_count) {
+  static_assert(kAccCount == 8 || kAccCount == 16);
+  constexpr size_t kColBytes = static_cast<size_t>(kAccCount) * 16;
+
+  int32x4_t a0 = vld1q_s32(biases + 0);
+  int32x4_t a1 = vld1q_s32(biases + 4);
+  int32x4_t a2 = vld1q_s32(biases + 8);
+  int32x4_t a3 = vld1q_s32(biases + 12);
+  int32x4_t a4 = vld1q_s32(biases + 16);
+  int32x4_t a5 = vld1q_s32(biases + 20);
+  int32x4_t a6 = vld1q_s32(biases + 24);
+  int32x4_t a7 = vld1q_s32(biases + 28);
+  int32x4_t a8{}, a9{}, a10{}, a11{}, a12{}, a13{}, a14{}, a15{};
+  if constexpr (kAccCount == 16) {
+    a8 = vld1q_s32(biases + 32);
+    a9 = vld1q_s32(biases + 36);
+    a10 = vld1q_s32(biases + 40);
+    a11 = vld1q_s32(biases + 44);
+    a12 = vld1q_s32(biases + 48);
+    a13 = vld1q_s32(biases + 52);
+    a14 = vld1q_s32(biases + 56);
+    a15 = vld1q_s32(biases + 60);
+  }
+
+  auto apply_lane = [&](const int8_t* col, int8x16_t inv, auto lane_tag) {
+    constexpr int lane = decltype(lane_tag)::value;
+    a0 = vdotq_laneq_s32(a0, vld1q_s8(col + 0), inv, lane);
+    a1 = vdotq_laneq_s32(a1, vld1q_s8(col + 16), inv, lane);
+    a2 = vdotq_laneq_s32(a2, vld1q_s8(col + 32), inv, lane);
+    a3 = vdotq_laneq_s32(a3, vld1q_s8(col + 48), inv, lane);
+    a4 = vdotq_laneq_s32(a4, vld1q_s8(col + 64), inv, lane);
+    a5 = vdotq_laneq_s32(a5, vld1q_s8(col + 80), inv, lane);
+    a6 = vdotq_laneq_s32(a6, vld1q_s8(col + 96), inv, lane);
+    a7 = vdotq_laneq_s32(a7, vld1q_s8(col + 112), inv, lane);
+    if constexpr (kAccCount == 16) {
+      a8 = vdotq_laneq_s32(a8, vld1q_s8(col + 128), inv, lane);
+      a9 = vdotq_laneq_s32(a9, vld1q_s8(col + 144), inv, lane);
+      a10 = vdotq_laneq_s32(a10, vld1q_s8(col + 160), inv, lane);
+      a11 = vdotq_laneq_s32(a11, vld1q_s8(col + 176), inv, lane);
+      a12 = vdotq_laneq_s32(a12, vld1q_s8(col + 192), inv, lane);
+      a13 = vdotq_laneq_s32(a13, vld1q_s8(col + 208), inv, lane);
+      a14 = vdotq_laneq_s32(a14, vld1q_s8(col + 224), inv, lane);
+      a15 = vdotq_laneq_s32(a15, vld1q_s8(col + 240), inv, lane);
+    }
+  };
+
+  int idx = 0;
+  for (; idx + 4 <= nnz_count; idx += 4) {
+    const int c0 = nnz[idx + 0];
+    const int c1 = nnz[idx + 1];
+    const int c2 = nnz[idx + 2];
+    const int c3 = nnz[idx + 3];
+    uint32x4_t in_u32 = vdupq_n_u32(in32[c0]);
+    in_u32 = vsetq_lane_u32(in32[c1], in_u32, 1);
+    in_u32 = vsetq_lane_u32(in32[c2], in_u32, 2);
+    in_u32 = vsetq_lane_u32(in32[c3], in_u32, 3);
+    const int8x16_t in_v = vreinterpretq_s8_u32(in_u32);
+    apply_lane(transposed_weights + static_cast<size_t>(c0) * kColBytes, in_v,
+               std::integral_constant<int, 0>{});
+    apply_lane(transposed_weights + static_cast<size_t>(c1) * kColBytes, in_v,
+               std::integral_constant<int, 1>{});
+    apply_lane(transposed_weights + static_cast<size_t>(c2) * kColBytes, in_v,
+               std::integral_constant<int, 2>{});
+    apply_lane(transposed_weights + static_cast<size_t>(c3) * kColBytes, in_v,
+               std::integral_constant<int, 3>{});
+  }
+  for (; idx < nnz_count; ++idx) {
+    const int c = nnz[idx];
+    const int8x16_t in_val = vreinterpretq_s8_u32(vdupq_n_u32(in32[c]));
+    const int8_t* col = transposed_weights + static_cast<size_t>(c) * kColBytes;
+    a0 = vdotq_s32(a0, in_val, vld1q_s8(col + 0));
+    a1 = vdotq_s32(a1, in_val, vld1q_s8(col + 16));
+    a2 = vdotq_s32(a2, in_val, vld1q_s8(col + 32));
+    a3 = vdotq_s32(a3, in_val, vld1q_s8(col + 48));
+    a4 = vdotq_s32(a4, in_val, vld1q_s8(col + 64));
+    a5 = vdotq_s32(a5, in_val, vld1q_s8(col + 80));
+    a6 = vdotq_s32(a6, in_val, vld1q_s8(col + 96));
+    a7 = vdotq_s32(a7, in_val, vld1q_s8(col + 112));
+    if constexpr (kAccCount == 16) {
+      a8 = vdotq_s32(a8, in_val, vld1q_s8(col + 128));
+      a9 = vdotq_s32(a9, in_val, vld1q_s8(col + 144));
+      a10 = vdotq_s32(a10, in_val, vld1q_s8(col + 160));
+      a11 = vdotq_s32(a11, in_val, vld1q_s8(col + 176));
+      a12 = vdotq_s32(a12, in_val, vld1q_s8(col + 192));
+      a13 = vdotq_s32(a13, in_val, vld1q_s8(col + 208));
+      a14 = vdotq_s32(a14, in_val, vld1q_s8(col + 224));
+      a15 = vdotq_s32(a15, in_val, vld1q_s8(col + 240));
+    }
+  }
+
+  if constexpr (kAccCount == 8) {
+    return {a0, a1, a2, a3, a4, a5, a6, a7};
+  } else {
+    return {a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15};
+  }
+}
+
+template <int kOutVecs>
+LUNA_NEON_ALWAYS_INLINE void StoreRelu32Vecs(const std::array<int32x4_t, kOutVecs * 4>& acc,
+                                             uint8_t* out,
+                                             int shift) {
+  if (shift == 7) {
+    for (int g = 0; g < kOutVecs; ++g) {
+      vst1q_u8(out + g * 16,
+               vreinterpretq_u8_s8(Relu32From4Regs<7>(
+                   acc[g * 4 + 0], acc[g * 4 + 1], acc[g * 4 + 2], acc[g * 4 + 3])));
+    }
+  } else if (shift == 6) {
+    for (int g = 0; g < kOutVecs; ++g) {
+      vst1q_u8(out + g * 16,
+               vreinterpretq_u8_s8(Relu32From4Regs<6>(
+                   acc[g * 4 + 0], acc[g * 4 + 1], acc[g * 4 + 2], acc[g * 4 + 3])));
+    }
+  } else {
+    alignas(16) int32_t tmp[kOutVecs * 16];
+    for (int k = 0; k < kOutVecs * 4; ++k) vst1q_s32(tmp + k * 4, acc[k]);
+    ClippedRelu32(tmp, out, kOutVecs * 16, shift);
+  }
+}
+
+}  // namespace detail
+#endif
 
 inline void AffineSparse32Relu(const int8_t* transposed_weights,
                                const int32_t* biases,
@@ -1076,20 +1425,9 @@ inline void AffineSparse32Relu(const int8_t* transposed_weights,
                                uint8_t* out_a1,
                                int shift) {
 #if defined(__ARM_FEATURE_DOTPROD)
-  int32x4_t acc[8];
-  for (int k = 0; k < 8; ++k) acc[k] = vld1q_s32(biases + k * 4);
-  const auto* in32 = reinterpret_cast<const uint32_t*>(input);
-  for (int idx = 0; idx < nnz_count; ++idx) {
-    const int c = nnz[idx];
-    const int8x16_t in_val = vreinterpretq_s8_u32(vdupq_n_u32(in32[c]));
-    const int8_t* col = transposed_weights + static_cast<size_t>(c) * 128;
-    for (int k = 0; k < 8; ++k) {
-      acc[k] = vdotq_s32(acc[k], in_val, vld1q_s8(col + k * 16));
-    }
-  }
-  alignas(16) int32_t tmp[32];
-  for (int k = 0; k < 8; ++k) vst1q_s32(tmp + k * 4, acc[k]);
-  ClippedRelu32(tmp, out_a1, 32, shift);
+  const auto acc = detail::AccumulateSparseL1<8>(
+      transposed_weights, biases, reinterpret_cast<const uint32_t*>(input), nnz, nnz_count);
+  detail::StoreRelu32Vecs<2>(acc, out_a1, shift);
 #else
   reference::AffineSparse32Relu(transposed_weights, biases, input, nnz, nnz_count, out_a1, shift);
 #endif
@@ -1103,24 +1441,96 @@ inline void AffineSparse64Relu(const int8_t* transposed_weights,
                                uint8_t* out_a1,
                                int shift) {
 #if defined(__ARM_FEATURE_DOTPROD)
-  int32x4_t acc[16];
-  for (int k = 0; k < 16; ++k) acc[k] = vld1q_s32(biases + k * 4);
-  const auto* in32 = reinterpret_cast<const uint32_t*>(input);
-  for (int idx = 0; idx < nnz_count; ++idx) {
-    const int c = nnz[idx];
-    const int8x16_t in_val = vreinterpretq_s8_u32(vdupq_n_u32(in32[c]));
-    const int8_t* col = transposed_weights + static_cast<size_t>(c) * 256;
-    for (int k = 0; k < 16; ++k) {
-      acc[k] = vdotq_s32(acc[k], in_val, vld1q_s8(col + k * 16));
-    }
-  }
-  alignas(16) int32_t tmp[64];
-  for (int k = 0; k < 16; ++k) vst1q_s32(tmp + k * 4, acc[k]);
-  ClippedRelu32(tmp, out_a1, 64, shift);
+  const auto acc = detail::AccumulateSparseL1<16>(
+      transposed_weights, biases, reinterpret_cast<const uint32_t*>(input), nnz, nnz_count);
+  detail::StoreRelu32Vecs<4>(acc, out_a1, shift);
 #else
   reference::AffineSparse64Relu(transposed_weights, biases, input, nnz, nnz_count, out_a1, shift);
 #endif
 }
+
+// Fully fused NEON dotprod propagation: keeps L1 and L2 activations in NEON
+// registers straight through to the output dot product with zero stack spills
+// between layers and branchless uint8_t NNZ extraction.
+#if defined(__ARM_FEATURE_DOTPROD)
+template <int TransformedDim, int L1OutDim, int L2OutDim, bool Pairwise, bool SkipL1>
+LUNA_NEON_ALWAYS_INLINE int32_t PropagateFusedNeonDotprod(const int16_t* __restrict stm_half,
+                                                          const int16_t* __restrict opp_half,
+                                                          const int8_t* __restrict l1_sparse_w,
+                                                          const int32_t* __restrict l1_bias,
+                                                          const int8_t* __restrict l2_w,
+                                                          const int32_t* __restrict l2_bias,
+                                                          const int8_t* __restrict l3_w,
+                                                          int32_t l3_bias,
+                                                          int l1_shift) {
+  constexpr int kEffL1In = Pairwise ? TransformedDim : (TransformedDim * 2);
+  constexpr int kL1Accs = L1OutDim / 4;
+  constexpr int kL1Vecs = L1OutDim / 16;
+  constexpr int kL2Vecs = L2OutDim / 16;
+
+  alignas(kSimdAlignment) uint8_t input[kEffL1In];
+  alignas(16) uint8_t nnz[kEffL1In / 4 + 8];
+  const int nnz_count = Pairwise ? PairwiseReluWithNnzU8(stm_half, opp_half, input, nnz, TransformedDim)
+                                 : ClippedReluWithNnzU8(stm_half, opp_half, input, nnz, TransformedDim);
+
+  const auto acc = detail::AccumulateSparseL1<kL1Accs>(
+      l1_sparse_w, l1_bias, reinterpret_cast<const uint32_t*>(input), nnz, nnz_count);
+
+  int8x16_t a1[kL1Vecs];
+  if (l1_shift == 7) {
+    for (int g = 0; g < kL1Vecs; ++g) {
+      a1[g] = detail::Relu32From4Regs<7>(acc[g * 4 + 0], acc[g * 4 + 1], acc[g * 4 + 2],
+                                         acc[g * 4 + 3]);
+    }
+  } else {
+    for (int g = 0; g < kL1Vecs; ++g) {
+      a1[g] = detail::Relu32From4Regs<6>(acc[g * 4 + 0], acc[g * 4 + 1], acc[g * 4 + 2],
+                                         acc[g * 4 + 3]);
+    }
+  }
+
+  auto l2_block4 = [&](int o) -> int32x4_t {
+    const int8_t* r0 = l2_w + static_cast<size_t>(o + 0) * L1OutDim;
+    const int8_t* r1 = l2_w + static_cast<size_t>(o + 1) * L1OutDim;
+    const int8_t* r2 = l2_w + static_cast<size_t>(o + 2) * L1OutDim;
+    const int8_t* r3 = l2_w + static_cast<size_t>(o + 3) * L1OutDim;
+    int32x4_t s0 = vdotq_s32(vdupq_n_s32(0), a1[0], vld1q_s8(r0));
+    int32x4_t s1 = vdotq_s32(vdupq_n_s32(0), a1[0], vld1q_s8(r1));
+    int32x4_t s2 = vdotq_s32(vdupq_n_s32(0), a1[0], vld1q_s8(r2));
+    int32x4_t s3 = vdotq_s32(vdupq_n_s32(0), a1[0], vld1q_s8(r3));
+    for (int g = 1; g < kL1Vecs; ++g) {
+      s0 = vdotq_s32(s0, a1[g], vld1q_s8(r0 + g * 16));
+      s1 = vdotq_s32(s1, a1[g], vld1q_s8(r1 + g * 16));
+      s2 = vdotq_s32(s2, a1[g], vld1q_s8(r2 + g * 16));
+      s3 = vdotq_s32(s3, a1[g], vld1q_s8(r3 + g * 16));
+    }
+    const int32x4_t sums = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
+    return vaddq_s32(sums, vld1q_s32(l2_bias + o));
+  };
+
+  int8x16_t a2[kL2Vecs];
+  for (int g = 0; g < kL2Vecs; ++g) {
+    const int base = g * 16;
+    a2[g] = detail::Relu32From4Regs<6>(l2_block4(base + 0), l2_block4(base + 4),
+                                       l2_block4(base + 8), l2_block4(base + 12));
+  }
+
+  int32x4_t out0 = vdotq_s32(vdupq_n_s32(0), a2[0], vld1q_s8(l3_w + 0));
+  int32x4_t out1 = vdotq_s32(vdupq_n_s32(0), a2[1], vld1q_s8(l3_w + 16));
+  for (int g = 2; g < kL2Vecs; g += 2) {
+    out0 = vdotq_s32(out0, a2[g + 0], vld1q_s8(l3_w + (g + 0) * 16));
+    out1 = vdotq_s32(out1, a2[g + 1], vld1q_s8(l3_w + (g + 1) * 16));
+  }
+  if constexpr (SkipL1) {
+    const int8_t* skip_w = l3_w + L2OutDim;
+    for (int g = 0; g < kL1Vecs; g += 2) {
+      out0 = vdotq_s32(out0, a1[g + 0], vld1q_s8(skip_w + (g + 0) * 16));
+      out1 = vdotq_s32(out1, a1[g + 1], vld1q_s8(skip_w + (g + 1) * 16));
+    }
+  }
+  return l3_bias + vaddvq_s32(vaddq_s32(out0, out1));
+}
+#endif
 
 inline void AffineSparse32(const int8_t* transposed_weights,
                            const int32_t* biases,
