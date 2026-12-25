@@ -244,6 +244,24 @@ inline void RefreshRows(int16_t* half,
   for (int k = 0; k < count; ++k) AddRow(half, rows[k], dim);
 }
 
+// Single-pass Finny delta apply: updates `cache_acc` in place with all removed
+// and added feature rows and mirrors the result into `dst` without a second pass.
+inline void UpdateMultiRows(int16_t* dst,
+                            int16_t* cache_acc,
+                            const int16_t* const* removed,
+                            int rem_n,
+                            const int16_t* const* added,
+                            int add_n,
+                            int dim) {
+  for (int i = 0; i < dim; ++i) {
+    int16_t v = cache_acc[i];
+    for (int k = 0; k < rem_n; ++k) v = static_cast<int16_t>(v - removed[k][i]);
+    for (int k = 0; k < add_n; ++k) v = static_cast<int16_t>(v + added[k][i]);
+    cache_acc[i] = v;
+    dst[i] = v;
+  }
+}
+
 }  // namespace reference
 
 #if defined(LUNA_NNUE_AVX2)
@@ -430,6 +448,67 @@ inline void RefreshRows(int16_t* half,
     int16_t sum = bias[i];
     for (int k = 0; k < count; ++k) sum = static_cast<int16_t>(sum + rows[k][i]);
     half[i] = sum;
+  }
+}
+
+inline void UpdateMultiRows(int16_t* dst,
+                            int16_t* cache_acc,
+                            const int16_t* const* removed,
+                            int rem_n,
+                            const int16_t* const* added,
+                            int add_n,
+                            int dim) {
+  int i = 0;
+#if defined(LUNA_NNUE_AVX512_VNNI)
+  for (; i + 256 <= dim; i += 256) {
+    __m512i r[8];
+    for (int j = 0; j < 8; ++j)
+      r[j] = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(cache_acc + i + j * 32));
+    for (int k = 0; k < rem_n; ++k) {
+      const int16_t* row = removed[k] + i;
+      for (int j = 0; j < 8; ++j)
+        r[j] = _mm512_sub_epi16(
+            r[j], _mm512_loadu_si512(reinterpret_cast<const __m512i*>(row + j * 32)));
+    }
+    for (int k = 0; k < add_n; ++k) {
+      const int16_t* row = added[k] + i;
+      for (int j = 0; j < 8; ++j)
+        r[j] = _mm512_add_epi16(
+            r[j], _mm512_loadu_si512(reinterpret_cast<const __m512i*>(row + j * 32)));
+    }
+    for (int j = 0; j < 8; ++j) {
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(cache_acc + i + j * 32), r[j]);
+      _mm512_storeu_si512(reinterpret_cast<__m512i*>(dst + i + j * 32), r[j]);
+    }
+  }
+#endif
+  for (; i + 128 <= dim; i += 128) {
+    __m256i r[8];
+    for (int j = 0; j < 8; ++j)
+      r[j] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cache_acc + i + j * 16));
+    for (int k = 0; k < rem_n; ++k) {
+      const int16_t* row = removed[k] + i;
+      for (int j = 0; j < 8; ++j)
+        r[j] = _mm256_sub_epi16(
+            r[j], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + j * 16)));
+    }
+    for (int k = 0; k < add_n; ++k) {
+      const int16_t* row = added[k] + i;
+      for (int j = 0; j < 8; ++j)
+        r[j] = _mm256_add_epi16(
+            r[j], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + j * 16)));
+    }
+    for (int j = 0; j < 8; ++j) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(cache_acc + i + j * 16), r[j]);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + j * 16), r[j]);
+    }
+  }
+  for (; i < dim; ++i) {
+    int16_t v = cache_acc[i];
+    for (int k = 0; k < rem_n; ++k) v = static_cast<int16_t>(v - removed[k][i]);
+    for (int k = 0; k < add_n; ++k) v = static_cast<int16_t>(v + added[k][i]);
+    cache_acc[i] = v;
+    dst[i] = v;
   }
 }
 
@@ -926,39 +1005,78 @@ inline void RefreshRows(int16_t* half,
                         int count,
                         int dim) {
   int i = 0;
-  for (; i + 64 <= dim; i += 64) {
-    int16x8_t r0 = vld1q_s16(bias + i + 0);
-    int16x8_t r1 = vld1q_s16(bias + i + 8);
-    int16x8_t r2 = vld1q_s16(bias + i + 16);
-    int16x8_t r3 = vld1q_s16(bias + i + 24);
-    int16x8_t r4 = vld1q_s16(bias + i + 32);
-    int16x8_t r5 = vld1q_s16(bias + i + 40);
-    int16x8_t r6 = vld1q_s16(bias + i + 48);
-    int16x8_t r7 = vld1q_s16(bias + i + 56);
+  // Use 16 of ARM64's 32 NEON registers (128 int16 = 2 passes for 256).
+  for (; i + 128 <= dim; i += 128) {
+    int16x8_t r[16];
+    for (int j = 0; j < 16; ++j) r[j] = vld1q_s16(bias + i + j * 8);
     for (int k = 0; k < count; ++k) {
       const int16_t* row = rows[k] + i;
-      r0 = vaddq_s16(r0, vld1q_s16(row + 0));
-      r1 = vaddq_s16(r1, vld1q_s16(row + 8));
-      r2 = vaddq_s16(r2, vld1q_s16(row + 16));
-      r3 = vaddq_s16(r3, vld1q_s16(row + 24));
-      r4 = vaddq_s16(r4, vld1q_s16(row + 32));
-      r5 = vaddq_s16(r5, vld1q_s16(row + 40));
-      r6 = vaddq_s16(r6, vld1q_s16(row + 48));
-      r7 = vaddq_s16(r7, vld1q_s16(row + 56));
+      for (int j = 0; j < 16; ++j) r[j] = vaddq_s16(r[j], vld1q_s16(row + j * 8));
     }
-    vst1q_s16(half + i + 0, r0);
-    vst1q_s16(half + i + 8, r1);
-    vst1q_s16(half + i + 16, r2);
-    vst1q_s16(half + i + 24, r3);
-    vst1q_s16(half + i + 32, r4);
-    vst1q_s16(half + i + 40, r5);
-    vst1q_s16(half + i + 48, r6);
-    vst1q_s16(half + i + 56, r7);
+    for (int j = 0; j < 16; ++j) vst1q_s16(half + i + j * 8, r[j]);
+  }
+  for (; i + 64 <= dim; i += 64) {
+    int16x8_t r[8];
+    for (int j = 0; j < 8; ++j) r[j] = vld1q_s16(bias + i + j * 8);
+    for (int k = 0; k < count; ++k) {
+      const int16_t* row = rows[k] + i;
+      for (int j = 0; j < 8; ++j) r[j] = vaddq_s16(r[j], vld1q_s16(row + j * 8));
+    }
+    for (int j = 0; j < 8; ++j) vst1q_s16(half + i + j * 8, r[j]);
   }
   for (; i < dim; ++i) {
     int16_t sum = bias[i];
     for (int k = 0; k < count; ++k) sum = static_cast<int16_t>(sum + rows[k][i]);
     half[i] = sum;
+  }
+}
+
+inline void UpdateMultiRows(int16_t* __restrict dst,
+                            int16_t* __restrict cache_acc,
+                            const int16_t* const* __restrict removed,
+                            int rem_n,
+                            const int16_t* const* __restrict added,
+                            int add_n,
+                            int dim) {
+  int i = 0;
+  for (; i + 128 <= dim; i += 128) {
+    int16x8_t r[16];
+    for (int j = 0; j < 16; ++j) r[j] = vld1q_s16(cache_acc + i + j * 8);
+    for (int k = 0; k < rem_n; ++k) {
+      const int16_t* row = removed[k] + i;
+      for (int j = 0; j < 16; ++j) r[j] = vsubq_s16(r[j], vld1q_s16(row + j * 8));
+    }
+    for (int k = 0; k < add_n; ++k) {
+      const int16_t* row = added[k] + i;
+      for (int j = 0; j < 16; ++j) r[j] = vaddq_s16(r[j], vld1q_s16(row + j * 8));
+    }
+    for (int j = 0; j < 16; ++j) {
+      vst1q_s16(cache_acc + i + j * 8, r[j]);
+      vst1q_s16(dst + i + j * 8, r[j]);
+    }
+  }
+  for (; i + 64 <= dim; i += 64) {
+    int16x8_t r[8];
+    for (int j = 0; j < 8; ++j) r[j] = vld1q_s16(cache_acc + i + j * 8);
+    for (int k = 0; k < rem_n; ++k) {
+      const int16_t* row = removed[k] + i;
+      for (int j = 0; j < 8; ++j) r[j] = vsubq_s16(r[j], vld1q_s16(row + j * 8));
+    }
+    for (int k = 0; k < add_n; ++k) {
+      const int16_t* row = added[k] + i;
+      for (int j = 0; j < 8; ++j) r[j] = vaddq_s16(r[j], vld1q_s16(row + j * 8));
+    }
+    for (int j = 0; j < 8; ++j) {
+      vst1q_s16(cache_acc + i + j * 8, r[j]);
+      vst1q_s16(dst + i + j * 8, r[j]);
+    }
+  }
+  for (; i < dim; ++i) {
+    int16_t v = cache_acc[i];
+    for (int k = 0; k < rem_n; ++k) v = static_cast<int16_t>(v - removed[k][i]);
+    for (int k = 0; k < add_n; ++k) v = static_cast<int16_t>(v + added[k][i]);
+    cache_acc[i] = v;
+    dst[i] = v;
   }
 }
 
@@ -1571,6 +1689,7 @@ using reference::PairwiseRelu;
 using reference::PairwiseReluWithNnz;
 using reference::RefreshRows;
 using reference::SubRow;
+using reference::UpdateMultiRows;
 using reference::UpdateSub2Add2;
 using reference::UpdateSubAdd;
 

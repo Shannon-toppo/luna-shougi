@@ -62,6 +62,18 @@ BonaPiece Orient(Color perspective, BonaPiece bona) {
   return perspective == kBlack ? bona : InvertBona(bona);
 }
 
+inline void PrefetchFeatureRow(const int16_t* row) {
+#if defined(__GNUC__) || defined(__clang__)
+  const auto* p = reinterpret_cast<const char*>(row);
+  constexpr size_t kRowBytes = static_cast<size_t>(kTransformedDim) * sizeof(int16_t);
+  for (size_t off = 0; off < kRowBytes; off += 128) {
+    __builtin_prefetch(p + off, 0, 3);
+  }
+#else
+  (void)row;
+#endif
+}
+
 void RefreshBoth(const Network& net, const Position& pos, Accumulator& acc) {
   const BonaList list = BuildBonaList(pos);
   net.Refresh(acc, kBlack, list, PerspectiveKing(pos, kBlack));
@@ -221,7 +233,7 @@ int Evaluate(const Position& pos) {
 
 void EvalState::Reset(const Position& root) {
   root_undo_depth_ = root.UndoableMoves();
-  slots_[0].computed = false;
+  computed_[0] = 0;
   if (!finny_) finny_ = std::make_unique<FinnyTable>();
   const uint32_t gen = TheGeneration();
   if (net_generation_ != gen) {
@@ -236,20 +248,24 @@ void EvalState::RefreshHalfWithFinny(const Network& net,
                                      Accumulator& acc,
                                      Color perspective,
                                      const Position& pos) {
+  static_assert(kPieceNb <= 256, "Piece enum must fit in uint8_t for compact FinnyEntry");
   const Square king = PerspectiveKing(pos, perspective);
   FinnyEntry& fe = (*finny_)[perspective][king];
+  const Bitboard cur_occ = AndNot(pos.Occupied(), pos.Pieces(kKing));
 
   if (!fe.valid) {
     net.Refresh(acc, perspective, BuildBonaList(pos), king);
     fe.acc = acc.half[perspective];
-    for (Square sq = 0; sq < kSquareNb; ++sq) {
-      const Piece p = pos.PieceOn(sq);
-      fe.board[sq] = (p != kNoPiece && TypeOf(p) != kKing) ? p : kNoPiece;
+    fe.occ = cur_occ;
+    fe.board.fill(static_cast<uint8_t>(kNoPiece));
+    Bitboard b = cur_occ;
+    while (b.Any()) {
+      const Square sq = b.PopLsb();
+      fe.board[sq] = static_cast<uint8_t>(pos.PieceOn(sq));
     }
     for (int c = 0; c < kColorNb; ++c) {
-      fe.hand[c].fill(0);
-      for (const PieceType pt : kHandTypes) {
-        fe.hand[c][pt] = static_cast<int8_t>(pos.HandCount(static_cast<Color>(c), pt));
+      for (size_t h = 0; h < kHandTypes.size(); ++h) {
+        fe.hand[c][h] = static_cast<uint8_t>(pos.HandCount(static_cast<Color>(c), kHandTypes[h]));
       }
     }
     fe.valid = true;
@@ -261,27 +277,36 @@ void EvalState::RefreshHalfWithFinny(const Network& net,
   int rem_n = 0;
   int add_n = 0;
 
-  for (Square sq = 0; sq < kSquareNb; ++sq) {
+  // Scan only squares occupied before or now (excluding kings), skipping empty
+  // squares in O(1) via bitboard iteration.
+  Bitboard scan = cur_occ | fe.occ;
+  while (scan.Any()) {
+    const Square sq = scan.PopLsb();
     const Piece raw = pos.PieceOn(sq);
-    const Piece cur = (raw != kNoPiece && TypeOf(raw) != kKing) ? raw : kNoPiece;
-    const Piece prev = fe.board[sq];
+    const uint8_t cur =
+        (raw != kNoPiece && TypeOf(raw) != kKing) ? static_cast<uint8_t>(raw) : uint8_t{kNoPiece};
+    const uint8_t prev = fe.board[sq];
     if (cur == prev) continue;
     if (prev != kNoPiece && rem_n < 64) {
+      const Piece p = static_cast<Piece>(prev);
       removed[rem_n++] = net.FeatureRow(
-          FeatureIndex(king, Orient(perspective, BoardBona(ColorOf(prev), TypeOf(prev), sq))));
+          FeatureIndex(king, Orient(perspective, BoardBona(ColorOf(p), TypeOf(p), sq))));
     }
     if (cur != kNoPiece && add_n < 64) {
+      const Piece p = static_cast<Piece>(cur);
       added[add_n++] = net.FeatureRow(
-          FeatureIndex(king, Orient(perspective, BoardBona(ColorOf(cur), TypeOf(cur), sq))));
+          FeatureIndex(king, Orient(perspective, BoardBona(ColorOf(p), TypeOf(p), sq))));
     }
     fe.board[sq] = cur;
   }
+  fe.occ = cur_occ;
 
   for (int c = 0; c < kColorNb; ++c) {
     const Color color = static_cast<Color>(c);
-    for (const PieceType pt : kHandTypes) {
+    for (size_t h = 0; h < kHandTypes.size(); ++h) {
+      const PieceType pt = kHandTypes[h];
       const int cur_cnt = pos.HandCount(color, pt);
-      const int prev_cnt = fe.hand[c][pt];
+      const int prev_cnt = fe.hand[c][h];
       if (cur_cnt == prev_cnt) continue;
       for (int i = cur_cnt; i < prev_cnt && rem_n < 64; ++i) {
         removed[rem_n++] =
@@ -291,33 +316,22 @@ void EvalState::RefreshHalfWithFinny(const Network& net,
         added[add_n++] =
             net.FeatureRow(FeatureIndex(king, Orient(perspective, HandBona(color, pt, i))));
       }
-      fe.hand[c][pt] = static_cast<int8_t>(cur_cnt);
+      fe.hand[c][h] = static_cast<uint8_t>(cur_cnt);
     }
   }
 
+  if (rem_n + add_n == 0) {
+    acc.half[perspective] = fe.acc;
+    return;
+  }
   if (rem_n + add_n >= 32) {
     net.Refresh(acc, perspective, BuildBonaList(pos), king);
     fe.acc = acc.half[perspective];
     return;
   }
 
-  int16_t* dst = fe.acc.data();
-  int r = 0;
-  int a = 0;
-  while (r + 2 <= rem_n && a + 2 <= add_n) {
-    UpdateSub2Add2(dst, dst, removed[r], removed[r + 1], added[a], added[a + 1], kTransformedDim);
-    r += 2;
-    a += 2;
-  }
-  while (r < rem_n && a < add_n) {
-    UpdateSubAdd(dst, dst, removed[r], added[a], kTransformedDim);
-    ++r;
-    ++a;
-  }
-  while (r < rem_n) SubRow(dst, removed[r++], kTransformedDim);
-  while (a < add_n) AddRow(dst, added[a++], kTransformedDim);
-
-  acc.half[perspective] = fe.acc;
+  UpdateMultiRows(acc.half[perspective].data(), fe.acc.data(), removed, rem_n, added, add_n,
+                  kTransformedDim);
 }
 
 int EvalState::Evaluate(const Position& pos) {
@@ -326,10 +340,10 @@ int EvalState::Evaluate(const Position& pos) {
   if (idx < 0 || idx >= kMaxSlots) return nnue::Evaluate(pos);
 
   const Network& net = TheNetwork();
-  if (!slots_[static_cast<size_t>(idx)].computed) {
+  if (!computed_[static_cast<size_t>(idx)]) {
     int start = -1;
     for (int j = idx - 1; j >= 0 && idx - j <= kMaxChain; --j) {
-      if (slots_[static_cast<size_t>(j)].computed) {
+      if (computed_[static_cast<size_t>(j)]) {
         start = j;
         break;
       }
@@ -344,22 +358,68 @@ int EvalState::Evaluate(const Position& pos) {
     }
 
     if (start < 0) {
-      RefreshHalfWithFinny(net, slots_[static_cast<size_t>(idx)].acc, kBlack, pos);
-      RefreshHalfWithFinny(net, slots_[static_cast<size_t>(idx)].acc, kWhite, pos);
-      slots_[static_cast<size_t>(idx)].computed = true;
+      RefreshHalfWithFinny(net, accs_[static_cast<size_t>(idx)], kBlack, pos);
+      RefreshHalfWithFinny(net, accs_[static_cast<size_t>(idx)], kWhite, pos);
+      computed_[static_cast<size_t>(idx)] = 1;
     } else {
+      const Square bking = PerspectiveKing(pos, kBlack);
+      const Square wking = PerspectiveKing(pos, kWhite);
       for (int k = start; k < idx; ++k) {
         const Position::Undo& undo = pos.UndoAt(root_undo_depth_ + k);
         const FeatureDelta delta = ComputeDelta(undo);
-        Accumulator& dst = slots_[static_cast<size_t>(k + 1)].acc;
-        const Accumulator& src = slots_[static_cast<size_t>(k)].acc;
+        Accumulator& dst = accs_[static_cast<size_t>(k + 1)];
+        const Accumulator& src = accs_[static_cast<size_t>(k)];
+
+        // Fast path (no king moved): prefetch white's feature rows before
+        // updating black's half so 64 MiB ft_weight latencies overlap.
+        if (delta.king_moved == kColorNb && delta.removed_size == 1 && delta.added_size == 1) {
+          const BonaPiece rem0 = delta.removed[0];
+          const BonaPiece add0 = delta.added[0];
+          const int16_t* b_sub0 = net.FeatureRow(FeatureIndex(bking, rem0));
+          const int16_t* b_add0 = net.FeatureRow(FeatureIndex(bking, add0));
+          const int16_t* w_sub0 = net.FeatureRow(FeatureIndex(wking, InvertBona(rem0)));
+          const int16_t* w_add0 = net.FeatureRow(FeatureIndex(wking, InvertBona(add0)));
+          PrefetchFeatureRow(w_sub0);
+          PrefetchFeatureRow(w_add0);
+          UpdateSubAdd(dst.half[kBlack].data(), src.half[kBlack].data(), b_sub0, b_add0,
+                       kTransformedDim);
+          UpdateSubAdd(dst.half[kWhite].data(), src.half[kWhite].data(), w_sub0, w_add0,
+                       kTransformedDim);
+          computed_[static_cast<size_t>(k + 1)] = 1;
+          continue;
+        }
+        if (delta.king_moved == kColorNb && delta.removed_size == 2 && delta.added_size == 2) {
+          const BonaPiece rem0 = delta.removed[0];
+          const BonaPiece rem1 = delta.removed[1];
+          const BonaPiece add0 = delta.added[0];
+          const BonaPiece add1 = delta.added[1];
+          const int16_t* b_sub0 = net.FeatureRow(FeatureIndex(bking, rem0));
+          const int16_t* b_sub1 = net.FeatureRow(FeatureIndex(bking, rem1));
+          const int16_t* b_add0 = net.FeatureRow(FeatureIndex(bking, add0));
+          const int16_t* b_add1 = net.FeatureRow(FeatureIndex(bking, add1));
+          const int16_t* w_sub0 = net.FeatureRow(FeatureIndex(wking, InvertBona(rem0)));
+          const int16_t* w_sub1 = net.FeatureRow(FeatureIndex(wking, InvertBona(rem1)));
+          const int16_t* w_add0 = net.FeatureRow(FeatureIndex(wking, InvertBona(add0)));
+          const int16_t* w_add1 = net.FeatureRow(FeatureIndex(wking, InvertBona(add1)));
+          PrefetchFeatureRow(w_sub0);
+          PrefetchFeatureRow(w_sub1);
+          PrefetchFeatureRow(w_add0);
+          PrefetchFeatureRow(w_add1);
+          UpdateSub2Add2(dst.half[kBlack].data(), src.half[kBlack].data(), b_sub0, b_sub1, b_add0,
+                         b_add1, kTransformedDim);
+          UpdateSub2Add2(dst.half[kWhite].data(), src.half[kWhite].data(), w_sub0, w_sub1, w_add0,
+                         w_add1, kTransformedDim);
+          computed_[static_cast<size_t>(k + 1)] = 1;
+          continue;
+        }
+
         for (int c = 0; c < kColorNb; ++c) {
           const Color perspective = static_cast<Color>(c);
           if (delta.king_moved == c) {
             RefreshHalfWithFinny(net, dst, perspective, pos);
             continue;
           }
-          const Square king = PerspectiveKing(pos, perspective);
+          const Square king = perspective == kBlack ? bking : wking;
           int16_t* dst_half = dst.half[perspective].data();
           const int16_t* src_half = src.half[perspective].data();
           if (delta.removed_size == 1 && delta.added_size == 1) {
@@ -392,12 +452,12 @@ int EvalState::Evaluate(const Position& pos) {
             }
           }
         }
-        slots_[static_cast<size_t>(k + 1)].computed = true;
+        computed_[static_cast<size_t>(k + 1)] = 1;
       }
     }
   }
 
-  return net.Propagate(slots_[static_cast<size_t>(idx)].acc, pos.SideToMove());
+  return net.Propagate(accs_[static_cast<size_t>(idx)], pos.SideToMove());
 }
 
 }  // namespace luna::nnue

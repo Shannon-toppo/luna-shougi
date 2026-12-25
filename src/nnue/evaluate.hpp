@@ -66,24 +66,22 @@ class EvalState {
   // DoNullMove leaves the accumulator unchanged and does not call this.
   void OnDoMove(const Position& pos) {
     const int idx = pos.UndoableMoves() - root_undo_depth_;
-    if (idx >= 0 && idx < kMaxSlots) slots_[static_cast<size_t>(idx)].computed = false;
+    if (idx >= 0 && idx < kMaxSlots) computed_[static_cast<size_t>(idx)] = 0;
   }
 
   int Evaluate(const Position& pos);
 
  private:
-  struct Slot {
-    Accumulator acc;
-    bool computed = false;
-  };
-
-  // Finny table entry: caches the last computed half-accumulator and piece
-  // layout for each (perspective, king square), turning king-move refreshes
-  // into small incremental updates instead of 38-row rebuilds.
+  // Finny table entry: caches the last computed half-accumulator and compact
+  // piece layout for each (perspective, king square), turning king-move
+  // refreshes into small incremental updates instead of 38-row rebuilds.
+  // Storing board as uint8_t[81] + non-king occupancy Bitboard keeps the full
+  // 2x81 table at ~104 KiB (within Apple Silicon's 128 KiB L1D).
   struct alignas(kSimdAlignment) FinnyEntry {
     std::array<int16_t, kTransformedDim> acc;
-    std::array<Piece, kSquareNb> board{};
-    std::array<std::array<int8_t, kPieceTypeNb>, kColorNb> hand{};
+    Bitboard occ{};
+    std::array<uint8_t, kSquareNb> board{};
+    std::array<std::array<uint8_t, 7>, kColorNb> hand{};
     bool valid = false;
   };
 
@@ -94,7 +92,8 @@ class EvalState {
                             Color perspective,
                             const Position& pos);
 
-  std::array<Slot, kMaxSlots> slots_{};
+  std::array<Accumulator, kMaxSlots> accs_{};
+  std::array<uint8_t, kMaxSlots> computed_{};
   std::unique_ptr<FinnyTable> finny_;
   uint32_t net_generation_ = 0;
   int root_undo_depth_ = 0;

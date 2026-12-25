@@ -217,6 +217,18 @@ TEST_CASE("the vector kernels compute what the scalar ones do", "[nnue]") {
         fused_ref.data(), vector_acc.data(), row.data(), sub1.data(), add1.data(), sub1.data(),
         kDim);
     REQUIRE(fused_vec == fused_ref);
+
+    const int16_t* rem_rows[] = {row.data(), sub1.data(), add1.data()};
+    const int16_t* add_rows[] = {add1.data(), row.data()};
+    std::vector<int16_t> cache_vec = vector_acc;
+    std::vector<int16_t> cache_ref = vector_acc;
+    std::vector<int16_t> multi_vec(kDim), multi_ref(kDim);
+    nnue::UpdateMultiRows(multi_vec.data(), cache_vec.data(), rem_rows, 3, add_rows, 2, kDim);
+    nnue::reference::UpdateMultiRows(
+        multi_ref.data(), cache_ref.data(), rem_rows, 3, add_rows, 2, kDim);
+    REQUIRE(multi_vec == multi_ref);
+    REQUIRE(cache_vec == cache_ref);
+    REQUIRE(multi_vec == cache_vec);
   }
 
   SECTION("clipped relu, including both ends of the clamp") {
