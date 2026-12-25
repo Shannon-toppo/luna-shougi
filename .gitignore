@@ -34,3 +34,4 @@ CTestTestfile.cmake
 # overwritten and this does not.
 dist/
 docs/.env
+docs/datagen-cluster.md
