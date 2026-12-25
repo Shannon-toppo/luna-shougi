@@ -68,7 +68,7 @@ class TranspositionTable {
   void Prefetch(uint64_t key) const {
     const void* addr = &clusters_[key & mask_];
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(addr, 0, 1);
+    __builtin_prefetch(addr, 0, 3);
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_prefetch(static_cast<const char*>(addr), _MM_HINT_T0);
 #else

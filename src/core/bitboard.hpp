@@ -132,6 +132,8 @@ struct Tables {
   std::array<std::array<Bitboard, kSquareNb>, kSquareNb> between{};
   // Forward ray from `sq` along a lance's direction (used to mask file attacks).
   std::array<std::array<Bitboard, kSquareNb>, kColorNb> lance_ray{};
+  // Empty-board diagonal pseudo-attacks (all 4 diagonal rays from `sq`).
+  std::array<Bitboard, kSquareNb> bishop_pseudo{};
 
   // Rank attacks: 9 columns * 128 inner-7-bit occupancies -> 9-bit mask.
   std::array<std::array<uint16_t, 128>, 9> rank_attacks{};
@@ -180,6 +182,10 @@ inline Bitboard Between(Square a, Square b) {
 
 inline Bitboard LanceRay(Color c, Square sq) {
   return kTables.lance_ray[c][sq];
+}
+
+inline Bitboard BishopPseudo(Square sq) {
+  return kTables.bishop_pseudo[sq];
 }
 
 inline Bitboard RankAttacks(Square sq, Bitboard occ) {

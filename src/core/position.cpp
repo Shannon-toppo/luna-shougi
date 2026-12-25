@@ -228,25 +228,69 @@ uint64_t Position::ComputeKey() const {
 
 Bitboard Position::AttackersTo(Square sq, Color by, Bitboard occ) const {
   const Color them = Opponent(by);
+  const Bitboard by_bb = by_color_[by];
   const Bitboard golds = by_type_[kGold] | by_type_[kProPawn] | by_type_[kProLance] |
                          by_type_[kProKnight] | by_type_[kProSilver];
   const Bitboard hdk = by_type_[kKing] | by_type_[kHorse] | by_type_[kDragon];
-  const Bitboard rooks = by_type_[kRook] | by_type_[kDragon];
-  const Bitboard bishops = by_type_[kBishop] | by_type_[kHorse];
 
-  const Bitboard att = (bb::StepAttack(them, kPawn, sq) & by_type_[kPawn]) |
-                       (bb::StepAttack(them, kKnight, sq) & by_type_[kKnight]) |
-                       (bb::StepAttack(them, kSilver, sq) & by_type_[kSilver]) |
-                       (bb::StepAttack(them, kGold, sq) & golds) |
-                       (bb::StepAttack(them, kKing, sq) & hdk) |
-                       (bb::LanceAttacks(them, sq, occ) & by_type_[kLance]) |
-                       (bb::BishopAttacks(sq, occ) & bishops) |
-                       (bb::RookAttacks(sq, occ) & rooks);
-  return att & by_color_[by];
+  Bitboard att = ((bb::StepAttack(them, kPawn, sq) & by_type_[kPawn]) |
+                  (bb::StepAttack(them, kKnight, sq) & by_type_[kKnight]) |
+                  (bb::StepAttack(them, kSilver, sq) & by_type_[kSilver]) |
+                  (bb::StepAttack(them, kGold, sq) & golds) |
+                  (bb::StepAttack(them, kKing, sq) & hdk)) &
+                 by_bb;
+
+  const Bitboard bishops = by_bb & (by_type_[kBishop] | by_type_[kHorse]);
+  if ((bb::BishopPseudo(sq) & bishops).Any()) {
+    att |= bb::BishopAttacks(sq, occ) & bishops;
+  }
+
+  const Bitboard rooks = by_bb & (by_type_[kRook] | by_type_[kDragon]);
+  const Bitboard lances = by_bb & by_type_[kLance];
+  if ((bb::RankBb(sq / 9) & rooks).Any()) {
+    att |= bb::RankAttacks(sq, occ) & rooks;
+  }
+  const Bitboard file_sliders =
+      (bb::FileBb(ColumnOf(sq)) & rooks) | (bb::LanceRay(them, sq) & lances);
+  if (file_sliders.Any()) {
+    att |= bb::FileAttacks(sq, occ) & file_sliders;
+  }
+  return att;
 }
 
 bool Position::IsSquareAttacked(Square sq, Color by) const {
-  return AttackersTo(sq, by, Occupied()).Any();
+  const Color them = Opponent(by);
+  const Bitboard by_bb = by_color_[by];
+  const Bitboard golds = by_type_[kGold] | by_type_[kProPawn] | by_type_[kProLance] |
+                         by_type_[kProKnight] | by_type_[kProSilver];
+  const Bitboard hdk = by_type_[kKing] | by_type_[kHorse] | by_type_[kDragon];
+
+  const Bitboard step_att = ((bb::StepAttack(them, kPawn, sq) & by_type_[kPawn]) |
+                             (bb::StepAttack(them, kKnight, sq) & by_type_[kKnight]) |
+                             (bb::StepAttack(them, kSilver, sq) & by_type_[kSilver]) |
+                             (bb::StepAttack(them, kGold, sq) & golds) |
+                             (bb::StepAttack(them, kKing, sq) & hdk)) &
+                            by_bb;
+  if (step_att.Any()) return true;
+
+  const Bitboard occ = Occupied();
+  const Bitboard bishops = by_bb & (by_type_[kBishop] | by_type_[kHorse]);
+  if ((bb::BishopPseudo(sq) & bishops).Any() && (bb::BishopAttacks(sq, occ) & bishops).Any()) {
+    return true;
+  }
+
+  const Bitboard rooks = by_bb & (by_type_[kRook] | by_type_[kDragon]);
+  if ((bb::RankBb(sq / 9) & rooks).Any() && (bb::RankAttacks(sq, occ) & rooks).Any()) {
+    return true;
+  }
+
+  const Bitboard lances = by_bb & by_type_[kLance];
+  const Bitboard file_sliders =
+      (bb::FileBb(ColumnOf(sq)) & rooks) | (bb::LanceRay(them, sq) & lances);
+  if (file_sliders.Any() && (bb::FileAttacks(sq, occ) & file_sliders).Any()) {
+    return true;
+  }
+  return false;
 }
 
 bool Position::IsKingAttacked(Color c) const {

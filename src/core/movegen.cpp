@@ -79,9 +79,10 @@ Bitboard PinnedBitboard(const Position& pos, Color us, Square ksq) {
   const Bitboard occ = pos.Occupied();
   const Bitboard own = pos.Pieces(us);
 
-  Bitboard snipers = (bb::RookAttacks(ksq, Bitboard{}) & pos.Rooks(them)) |
-                     (bb::BishopAttacks(ksq, Bitboard{}) & pos.Bishops(them)) |
-                     (bb::LanceAttacks(us, ksq, Bitboard{}) & pos.Pieces(them, kLance));
+  const Bitboard rook_axes = bb::FileBb(ColumnOf(ksq)) | bb::RankBb(ksq / 9);
+  Bitboard snipers = (rook_axes & pos.Rooks(them)) |
+                     (bb::BishopPseudo(ksq) & pos.Bishops(them)) |
+                     (bb::LanceRay(us, ksq) & pos.Pieces(them, kLance));
   while (snipers.Any()) {
     const Square s = snipers.PopLsb();
     const Bitboard between = bb::Between(ksq, s) & occ;
@@ -163,7 +164,6 @@ void GenerateLegalEvasions(Position& pos, MoveList& out) {
 
 PinInfo ComputePins(const Position& pos, Color us) {
   PinInfo info;
-  info.pin_dir.fill(-1);
   info.own_king = pos.KingSquare(us);
 
   const Color them = Opponent(us);
@@ -176,15 +176,15 @@ PinInfo ComputePins(const Position& pos, Color us) {
 
   const Bitboard occ = pos.Occupied();
   const Bitboard own = pos.Pieces(us);
-  Bitboard snipers = (bb::RookAttacks(info.own_king, Bitboard{}) & pos.Rooks(them)) |
-                     (bb::BishopAttacks(info.own_king, Bitboard{}) & pos.Bishops(them)) |
-                     (bb::LanceAttacks(us, info.own_king, Bitboard{}) & pos.Pieces(them, kLance));
+  const Bitboard rook_axes = bb::FileBb(ColumnOf(info.own_king)) | bb::RankBb(info.own_king / 9);
+  Bitboard snipers = (rook_axes & pos.Rooks(them)) |
+                     (bb::BishopPseudo(info.own_king) & pos.Bishops(them)) |
+                     (bb::LanceRay(us, info.own_king) & pos.Pieces(them, kLance));
   while (snipers.Any()) {
     const Square s = snipers.PopLsb();
     const Bitboard between = bb::Between(info.own_king, s) & occ;
     if (between.Any() && !between.MoreThanOne() && (between & own).Any()) {
-      const Square pinned_sq = between.Lsb();
-      info.pin_dir[pinned_sq] = DirectionBetween(info.own_king, s);
+      info.pinned |= between;
     }
   }
   return info;
@@ -208,9 +208,9 @@ bool IsMoveLegalNotInCheck(Position& pos, Move m, const PinInfo& pins) {
     return pos.AttackersTo(m.To(), them, occ_no_king).Empty();
   }
 
-  const int8_t pin = pins.pin_dir[from];
-  if (pin < 0) return true;
+  if (!pins.pinned.Test(from)) return true;
 
+  const int8_t pin = DirectionBetween(pins.own_king, from);
   const int8_t move_dir = DirectionBetween(from, m.To());
   return move_dir == pin || move_dir == static_cast<int8_t>(Opposite(static_cast<Direction>(pin)));
 }
@@ -335,8 +335,8 @@ void GenerateLegal(Position& pos, MoveList& out) {
           out.Add(Move::Normal(from, to, false));
         }
       }
-    } else if (pins.pin_dir[from] >= 0) {
-      const int8_t pin = pins.pin_dir[from];
+    } else if (pins.pinned.Test(from)) {
+      const int8_t pin = DirectionBetween(pins.own_king, from);
       const int8_t opp = static_cast<int8_t>(Opposite(static_cast<Direction>(pin)));
       while (dst.Any()) {
         const Square to = dst.PopLsb();

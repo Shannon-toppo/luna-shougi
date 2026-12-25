@@ -235,6 +235,11 @@ Tables::Tables() {
   // Diagonal sliding attack tables.
   BuildDiagTable(diag_se, diag_se_attacks, kSouthEast, kNorthWest, 0x9E3779B97F4A7C15ULL);
   BuildDiagTable(diag_sw, diag_sw_attacks, kSouthWest, kNorthEast, 0xBF58476D1CE4E5B9ULL);
+  for (Square sq = 0; sq < kSquareNb; ++sq) {
+    bishop_pseudo[sq] =
+        RayAttacksSlow(sq, kSouthEast, kNorthWest, Bitboard{}) |
+        RayAttacksSlow(sq, kSouthWest, kNorthEast, Bitboard{});
+  }
 }
 
 const Tables kTables;

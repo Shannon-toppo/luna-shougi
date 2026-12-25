@@ -12,9 +12,8 @@ namespace luna::movegen {
 // Allows O(1) legality checks for almost all pseudo-legal moves without
 // playing/undoing them on the board.
 struct PinInfo {
-  // Direction (0..7) from `own_king` toward `sq` if a friendly piece on `sq`
-  // is pinned by an enemy slider, or -1 otherwise.
-  std::array<int8_t, kSquareNb> pin_dir;
+  // Bitboard of friendly pieces pinned to `own_king` by an enemy slider.
+  Bitboard pinned;
   Square own_king = kSquareNone;
   // Square directly in front of the opponent's king, where a pawn drop gives
   // check and may be illegal (打ち歩詰め).

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 
+#include "core/attacks.hpp"
 #include "core/bitboard.hpp"
 #include "search/eval.hpp"
 
@@ -11,16 +12,12 @@ namespace {
 
 constexpr int kMaxSwaps = 48;
 
-// Pieces ordered by increasing PieceValue (matching eval.cpp's kValues):
-// Pawn(90) < Lance(315) < Knight(405) < Silver(495) < Gold/Pro*(540)
-// < Bishop(855) < Horse(945) < Rook(990) < Dragon(1395) < King(15000).
-constexpr std::array<PieceType, 14> kAttackerOrder = {
-    kPawn,      kLance,     kKnight,   kSilver,  kProPawn, kProLance, kProKnight,
-    kProSilver, kGold,      kBishop,   kHorse,   kRook,    kDragon,   kKing,
-};
-
 // Returns the least valuable piece type of `side` currently attacking `to`,
 // setting `from_sq` to its square, or kNoPieceType when none remains.
+// Checks piece types in exact PieceValue order (matching eval.cpp's kValues):
+// Pawn(90) < Lance(315) < Knight(405) < Silver(495) < Pro*/Gold(540)
+// < Bishop(855) < Horse(945) < Rook(990) < Dragon(1395) < King(15000),
+// guarding the five 540-value gold-like types with a single GoldLike check.
 PieceType LeastValuableAttacker(const Position& pos,
                                 Bitboard attackers,
                                 Color side,
@@ -28,14 +25,72 @@ PieceType LeastValuableAttacker(const Position& pos,
   const Bitboard side_att = attackers & pos.Pieces(side);
   if (side_att.Empty()) return kNoPieceType;
 
-  for (const PieceType pt : kAttackerOrder) {
-    const Bitboard b = side_att & pos.Pieces(pt);
-    if (b.Any()) {
+  Bitboard b;
+  if ((b = side_att & pos.Pieces(kPawn)).Any()) {
+    from_sq = b.Lsb();
+    return kPawn;
+  }
+  if ((b = side_att & pos.Pieces(kLance)).Any()) {
+    from_sq = b.Lsb();
+    return kLance;
+  }
+  if ((b = side_att & pos.Pieces(kKnight)).Any()) {
+    from_sq = b.Lsb();
+    return kKnight;
+  }
+  if ((b = side_att & pos.Pieces(kSilver)).Any()) {
+    from_sq = b.Lsb();
+    return kSilver;
+  }
+  if ((side_att & pos.GoldLike(side)).Any()) {
+    for (const PieceType pt : {kProPawn, kProLance, kProKnight, kProSilver, kGold}) {
+      if ((b = side_att & pos.Pieces(pt)).Any()) {
+        from_sq = b.Lsb();
+        return pt;
+      }
+    }
+  }
+  for (const PieceType pt : {kBishop, kHorse, kRook, kDragon, kKing}) {
+    if ((b = side_att & pos.Pieces(pt)).Any()) {
       from_sq = b.Lsb();
       return pt;
     }
   }
   return kNoPieceType;
+}
+
+// Uncovers only the slider axis that `from_sq` just vacated relative to `to`.
+// Knights never block any ray, and a piece on a diagonal/rank/file can only
+// uncover sliders along that same line.
+inline void UncoverXray(Bitboard& attackers,
+                        Square to,
+                        Square from_sq,
+                        PieceType attacker,
+                        Bitboard occ,
+                        Bitboard rooks,
+                        Bitboard bishops,
+                        Bitboard b_lances,
+                        Bitboard w_lances) {
+  if (attacker == kKnight) return;
+  const int8_t dir = DirectionBetween(to, from_sq);
+  if (dir < 0) return;
+  if ((dir & 1) != 0) {
+    if ((bb::BishopPseudo(to) & bishops & occ).Any()) {
+      attackers |= bb::BishopAttacks(to, occ) & bishops;
+    }
+  } else if (dir == kEast || dir == kWest) {
+    if ((bb::RankBb(to / 9) & rooks & occ).Any()) {
+      attackers |= bb::RankAttacks(to, occ) & rooks;
+    }
+  } else {
+    const Bitboard file_sliders =
+        ((bb::FileBb(ColumnOf(to)) & rooks) | (bb::LanceRay(kWhite, to) & b_lances) |
+         (bb::LanceRay(kBlack, to) & w_lances)) &
+        occ;
+    if (file_sliders.Any()) {
+      attackers |= bb::FileAttacks(to, occ) & file_sliders;
+    }
+  }
 }
 
 }  // namespace
@@ -91,11 +146,7 @@ int See(const Position& pos, Move m) {
     occupant = attacker;
     occ ^= bb::SquareBb(from_sq);
 
-    // Uncover any slider (rook, dragon, bishop, horse, lance) standing behind
-    // the spent attacker.
-    attackers |= (bb::RookAttacks(to, occ) & rooks) | (bb::BishopAttacks(to, occ) & bishops) |
-                 (bb::LanceAttacks(kWhite, to, occ) & b_lances) |
-                 (bb::LanceAttacks(kBlack, to, occ) & w_lances);
+    UncoverXray(attackers, to, from_sq, attacker, occ, rooks, bishops, b_lances, w_lances);
     attackers &= occ;
 
     side = Opponent(side);
@@ -155,9 +206,7 @@ bool SeeGe(const Position& pos, Move m, int threshold) {
     if (swap < res) break;
 
     occ ^= bb::SquareBb(from_sq);
-    attackers |= (bb::RookAttacks(to, occ) & rooks) | (bb::BishopAttacks(to, occ) & bishops) |
-                 (bb::LanceAttacks(kWhite, to, occ) & b_lances) |
-                 (bb::LanceAttacks(kBlack, to, occ) & w_lances);
+    UncoverXray(attackers, to, from_sq, attacker, occ, rooks, bishops, b_lances, w_lances);
     attackers &= occ;
 
     side = Opponent(side);

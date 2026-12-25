@@ -250,7 +250,7 @@ int MaterialGain(const Position& pos, Move m) {
 class Search::Worker {
  public:
   Worker(Search& search, int id) : search_(search), id_(id) {
-    stack_.resize(kMaxPly + 1);
+    move_bufs_.resize(kMaxPly + 1);
     history_.assign(static_cast<size_t>(kColorNb) * kHistoryOriginNb * kSquareNb, 0);
     capture_history_.assign(kCaptureHistorySize, 0);
     cont_history_.assign(static_cast<size_t>(kContSliceNb) * kContSliceSize, 0);
@@ -277,12 +277,12 @@ class Search::Worker {
       cont_gen_.fill(0);
       cont_gen_id_ = 1;
     }
-    for (Node& node : stack_) {
-      node.killers.fill(Move::None());
-      node.static_eval = eval::kInfinite;
-      node.moved_pt = kNoPieceType;
-      node.moved_to = kSquareNone;
-      node.excluded = Move::None();
+    for (PlyState& state : stack_) {
+      state.killers.fill(Move::None());
+      state.static_eval = eval::kInfinite;
+      state.moved_pt = kNoPieceType;
+      state.moved_to = kSquareNone;
+      state.excluded = Move::None();
     }
   }
 
@@ -300,12 +300,12 @@ class Search::Worker {
 
     // Killers belong to a position, which the opponent's reply has changed.
     // History is about which moves tend to work and only needs to fade.
-    for (Node& node : stack_) {
-      node.killers.fill(Move::None());
-      node.static_eval = eval::kInfinite;
-      node.moved_pt = kNoPieceType;
-      node.moved_to = kSquareNone;
-      node.excluded = Move::None();
+    for (PlyState& state : stack_) {
+      state.killers.fill(Move::None());
+      state.static_eval = eval::kInfinite;
+      state.moved_pt = kNoPieceType;
+      state.moved_to = kSquareNone;
+      state.excluded = Move::None();
     }
     if (history_dirty_) {
       for (int16_t& entry : history_) entry = static_cast<int16_t>(entry / 2);
@@ -320,18 +320,29 @@ class Search::Worker {
   const SearchResult& Result() const { return result_; }
 
  private:
-  // Per-ply scratch space. Kept off the call stack: a MoveList plus its scores
-  // is over 6KB, and kMaxPly of those would not fit in a thread's stack.
-  struct Node {
-    static constexpr int kMaxBadTacticals = 256;
-    MoveList moves;
-    std::array<int, kMaxMoves> scores{};
-    std::array<Move, kMaxBadTacticals> bad_tacticals;
+  // Compact per-ply metadata kept separate from the large move buffers (SoA)
+  // so all 129 plies stay within ~3 KiB of L1D cache.
+  struct PlyState {
     std::array<Move, 2> killers{};
     int static_eval = eval::kInfinite;
     PieceType moved_pt = kNoPieceType;
     Square moved_to = kSquareNone;
     Move excluded;
+  };
+
+  // Per-ply move generation scratch space (~6.7 KB per ply), kept off the call
+  // stack and separate from hot PlyState metadata.
+  struct MoveBuffer {
+    static constexpr int kMaxBadTacticals = 256;
+    MoveList moves;
+    std::array<int, kMaxMoves> scores{};
+    std::array<Move, kMaxBadTacticals> bad_tacticals;
+  };
+
+  struct CorrIndices {
+    size_t pawn;
+    size_t hand;
+    size_t major;
   };
 
   struct ContSlices {
@@ -367,8 +378,9 @@ class Search::Worker {
   int16_t& HistoryOf(Color us, Move m);
   int HistoryScore(Color us, Move m) const;
   void UpdatePv(int ply, Move m);
-  int EvalCorrection(Color us, int ply) const;
-  void UpdateEvalCorrection(Color us, int ply, int depth, int diff);
+  CorrIndices ComputeCorrIndices() const;
+  int EvalCorrection(Color us, int ply, const CorrIndices& idx) const;
+  void UpdateEvalCorrection(Color us, int ply, int depth, int diff, const CorrIndices& idx);
 
   int Evaluate(eval::dump::Site site, int ply) {
     const int score =
@@ -392,7 +404,8 @@ class Search::Worker {
   bool use_nnue_ = false;
   nnue::EvalState eval_state_;
 
-  std::vector<Node> stack_;
+  std::array<PlyState, kMaxPly + 1> stack_{};
+  std::vector<MoveBuffer> move_bufs_;
   std::vector<int16_t> history_;
   std::vector<int16_t> capture_history_;
   std::vector<int16_t> cont_history_;
@@ -411,9 +424,10 @@ class Search::Worker {
 
   // Published periodically so the main thread can total up the search's node
   // count without paying an atomic store on every node; `local_nodes_` is the
-  // copy the hot path actually counts with.
-  alignas(64) std::atomic<int64_t> nodes_{0};
-  int64_t local_nodes_ = 0;
+  // copy the hot path actually counts with. 128-byte alignment avoids false
+  // sharing on Apple Silicon's 128-byte cache lines.
+  alignas(128) std::atomic<int64_t> nodes_{0};
+  alignas(128) int64_t local_nodes_ = 0;
   int seldepth_ = 0;
   int root_depth_ = 0;
   SearchResult result_;
@@ -439,7 +453,7 @@ void Search::Worker::UpdateKillers(int ply, Move m) {
 int Search::Worker::ContSliceIndex(Color us, int ply, int ply_slot) const {
   const int prev_ply = ply - (ply_slot + 1);
   if (prev_ply < 0) return -1;
-  const Node& prev = stack_[prev_ply];
+  const PlyState& prev = stack_[prev_ply];
   if (prev.moved_pt == kNoPieceType || !IsSquareValid(prev.moved_to)) return -1;
   return (ply_slot * kContPieceTypeNb + ContPieceIndex(prev.moved_pt)) * kSquareNb +
          RelSq(us, prev.moved_to);
@@ -501,7 +515,7 @@ void Search::Worker::ApplyCaptureHistory(Color us, Move m, int bonus) {
 
 void Search::Worker::UpdateCountermove(Color us, int ply, Move m) {
   if (ply <= 0) return;
-  const Node& prev = stack_[ply - 1];
+  const PlyState& prev = stack_[ply - 1];
   if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
     history_dirty_ = true;
     countermoves_[us][prev.moved_pt][prev.moved_to] = m;
@@ -510,7 +524,7 @@ void Search::Worker::UpdateCountermove(Color us, int ply, Move m) {
 
 Move Search::Worker::CountermoveFor(Color us, int ply) const {
   if (ply <= 0) return Move::None();
-  const Node& prev = stack_[ply - 1];
+  const PlyState& prev = stack_[ply - 1];
   if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
     return countermoves_[us][prev.moved_pt][prev.moved_to];
   }
@@ -533,60 +547,61 @@ int Search::Worker::TacticalScore(Color us, Move m) const {
 }
 
 void Search::Worker::ScoreMoves(int ply, Move tt_move) {
-  Node& node = stack_[ply];
+  const PlyState& state = stack_[ply];
+  MoveBuffer& buf = move_bufs_[ply];
   const Color us = pos_.SideToMove();
   const Move cm = CountermoveFor(us, ply);
   const ContSlices cont = GetContSlices(us, ply);
 
-  for (int i = 0; i < node.moves.Size(); ++i) {
-    const Move m = node.moves[i];
+  for (int i = 0; i < buf.moves.Size(); ++i) {
+    const Move m = buf.moves[i];
     if (m == tt_move) {
-      node.scores[i] = kTtMoveScore;
+      buf.scores[i] = kTtMoveScore;
     } else if (!IsQuiet(pos_, m)) {
-      node.scores[i] = TacticalScore(us, m);
-    } else if (m == node.killers[0]) {
-      node.scores[i] = kKillerScore[0];
-    } else if (m == node.killers[1]) {
-      node.scores[i] = kKillerScore[1];
+      buf.scores[i] = TacticalScore(us, m);
+    } else if (m == state.killers[0]) {
+      buf.scores[i] = kKillerScore[0];
+    } else if (m == state.killers[1]) {
+      buf.scores[i] = kKillerScore[1];
     } else if (m == cm) {
-      node.scores[i] = kCountermoveScore;
+      buf.scores[i] = kCountermoveScore;
     } else {
-      node.scores[i] = CombinedQuietHistory(us, cont, m);
+      buf.scores[i] = CombinedQuietHistory(us, cont, m);
     }
   }
 }
 
 void Search::Worker::ScoreTacticals(int ply, Move tt_move) {
-  Node& node = stack_[ply];
+  MoveBuffer& buf = move_bufs_[ply];
   const Color us = pos_.SideToMove();
-  for (int i = 0; i < node.moves.Size(); ++i) {
-    const Move m = node.moves[i];
+  for (int i = 0; i < buf.moves.Size(); ++i) {
+    const Move m = buf.moves[i];
     if (m == tt_move) {
-      node.scores[i] = kTtMoveScore;
+      buf.scores[i] = kTtMoveScore;
       continue;
     }
-    node.scores[i] = TacticalScore(us, m);
+    buf.scores[i] = TacticalScore(us, m);
   }
 }
 
 void Search::Worker::ScoreQuiets(int ply, Color us, const ContSlices& cont) {
-  Node& node = stack_[ply];
-  for (int i = 0; i < node.moves.Size(); ++i) {
-    node.scores[i] = CombinedQuietHistory(us, cont, node.moves[i]);
+  MoveBuffer& buf = move_bufs_[ply];
+  for (int i = 0; i < buf.moves.Size(); ++i) {
+    buf.scores[i] = CombinedQuietHistory(us, cont, buf.moves[i]);
   }
 }
 
 Move Search::Worker::PickMove(int ply, int index) {
-  Node& node = stack_[ply];
+  MoveBuffer& buf = move_bufs_[ply];
   int best = index;
-  for (int i = index + 1; i < node.moves.Size(); ++i) {
-    if (node.scores[i] > node.scores[best]) best = i;
+  for (int i = index + 1; i < buf.moves.Size(); ++i) {
+    if (buf.scores[i] > buf.scores[best]) best = i;
   }
   if (best != index) {
-    std::swap(node.moves[index], node.moves[best]);
-    std::swap(node.scores[index], node.scores[best]);
+    std::swap(buf.moves[index], buf.moves[best]);
+    std::swap(buf.scores[index], buf.scores[best]);
   }
-  return node.moves[index];
+  return buf.moves[index];
 }
 
 void Search::Worker::UpdatePv(int ply, Move m) {
@@ -596,14 +611,18 @@ void Search::Worker::UpdatePv(int ply, Move m) {
   pv_length_[ply] = tail + 1;
 }
 
-int Search::Worker::EvalCorrection(Color us, int ply) const {
+Search::Worker::CorrIndices Search::Worker::ComputeCorrIndices() const {
+  return {PawnKingCorrIndex(pos_), HandCorrIndex(pos_), MajorCorrIndex(pos_)};
+}
+
+int Search::Worker::EvalCorrection(Color us, int ply, const CorrIndices& corr_idx) const {
   const size_t base = static_cast<size_t>(us) * kCorrTableSize;
-  const int p = pawn_corr_[base + PawnKingCorrIndex(pos_)];
-  const int h = hand_corr_[base + HandCorrIndex(pos_)];
-  const int m = major_corr_[base + MajorCorrIndex(pos_)];
+  const int p = pawn_corr_[base + corr_idx.pawn];
+  const int h = hand_corr_[base + corr_idx.hand];
+  const int m = major_corr_[base + corr_idx.major];
   int c = 0;
   if (ply > 0) {
-    const Node& prev = stack_[ply - 1];
+    const PlyState& prev = stack_[ply - 1];
     if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
       const size_t idx = static_cast<size_t>(us) * kContSliceSize +
                          static_cast<size_t>(ContPieceIndex(prev.moved_pt)) * kSquareNb +
@@ -615,17 +634,21 @@ int Search::Worker::EvalCorrection(Color us, int ply) const {
   return std::clamp(corr, -kCorrClamp, kCorrClamp);
 }
 
-void Search::Worker::UpdateEvalCorrection(Color us, int ply, int depth, int diff) {
+void Search::Worker::UpdateEvalCorrection(Color us,
+                                          int ply,
+                                          int depth,
+                                          int diff,
+                                          const CorrIndices& corr_idx) {
   history_dirty_ = true;
   const int clamped = std::clamp(diff, -kCorrClamp, kCorrClamp);
   const int weight = std::min(depth + 1, 16);
   const int bonus = (clamped * weight) / 8;
   const size_t base = static_cast<size_t>(us) * kCorrTableSize;
-  ApplyGravity(pawn_corr_[base + PawnKingCorrIndex(pos_)], bonus, kCorrMax);
-  ApplyGravity(hand_corr_[base + HandCorrIndex(pos_)], bonus, kCorrMax);
-  ApplyGravity(major_corr_[base + MajorCorrIndex(pos_)], bonus, kCorrMax);
+  ApplyGravity(pawn_corr_[base + corr_idx.pawn], bonus, kCorrMax);
+  ApplyGravity(hand_corr_[base + corr_idx.hand], bonus, kCorrMax);
+  ApplyGravity(major_corr_[base + corr_idx.major], bonus, kCorrMax);
   if (ply > 0) {
-    const Node& prev = stack_[ply - 1];
+    const PlyState& prev = stack_[ply - 1];
     if (prev.moved_pt != kNoPieceType && IsSquareValid(prev.moved_to)) {
       const size_t idx = static_cast<size_t>(us) * kContSliceSize +
                          static_cast<size_t>(ContPieceIndex(prev.moved_pt)) * kSquareNb +
@@ -692,8 +715,9 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply, bool in_check) {
   int best = -eval::kInfinite;
   int stand_pat = 0;
   if (!in_check) {
+    const CorrIndices corr_idx = ComputeCorrIndices();
     stand_pat = std::clamp(Evaluate(eval::dump::Site::kStandPat, ply) +
-                               EvalCorrection(pos_.SideToMove(), ply),
+                               EvalCorrection(pos_.SideToMove(), ply, corr_idx),
                            -kMateInMaxPly + 1, kMateInMaxPly - 1);
     best = stand_pat;
     if (tt_hit && !IsMateScore(probe.value)) {
@@ -707,15 +731,15 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply, bool in_check) {
     alpha = std::max(alpha, best);
   }
 
-  Node& node = stack_[ply];
-  node.moves.Clear();
+  MoveBuffer& buf = move_bufs_[ply];
+  buf.moves.Clear();
   Move best_move;
   if (in_check) {
-    movegen::GenerateLegal(pos_, node.moves);
-    if (node.moves.Empty()) return -eval::kMate + ply;
+    movegen::GenerateLegal(pos_, buf.moves);
+    if (buf.moves.Empty()) return -eval::kMate + ply;
     ScoreMoves(ply, tt_move);
 
-    for (int i = 0; i < node.moves.Size(); ++i) {
+    for (int i = 0; i < buf.moves.Size(); ++i) {
       const Move m = PickMove(ply, i);
       DoMove(m);
       const int score = -Quiescence(-beta, -alpha, ply + 1, pos_.InCheck());
@@ -738,30 +762,32 @@ int Search::Worker::Quiescence(int alpha, int beta, int ply, bool in_check) {
     return best;
   }
 
-  movegen::GeneratePseudoLegalCaptures(pos_, node.moves);
-  ScoreTacticals(ply, tt_move);
-  const movegen::PinInfo pins = movegen::ComputePins(pos_, pos_.SideToMove());
+  movegen::GeneratePseudoLegalCaptures(pos_, buf.moves);
+  if (!buf.moves.Empty()) {
+    ScoreTacticals(ply, tt_move);
+    const movegen::PinInfo pins = movegen::ComputePins(pos_, pos_.SideToMove());
 
-  for (int i = 0; i < node.moves.Size(); ++i) {
-    const Move m = PickMove(ply, i);
+    for (int i = 0; i < buf.moves.Size(); ++i) {
+      const Move m = PickMove(ply, i);
 
-    // Delta pruning and SEE run before legality checking so pruned captures
-    // pay nothing for king-safety verification.
-    if (stand_pat + MaterialGain(pos_, m) + kDeltaMargin <= alpha) continue;
-    if (!SeeGe(pos_, m, 0)) continue;
-    if (!movegen::IsMoveLegalNotInCheck(pos_, m, pins)) continue;
+      // Delta pruning and SEE run before legality checking so pruned captures
+      // pay nothing for king-safety verification.
+      if (stand_pat + MaterialGain(pos_, m) + kDeltaMargin <= alpha) continue;
+      if (!SeeGe(pos_, m, 0)) continue;
+      if (!movegen::IsMoveLegalNotInCheck(pos_, m, pins)) continue;
 
-    DoMove(m);
-    const int score = -Quiescence(-beta, -alpha, ply + 1, pos_.InCheck());
-    pos_.UndoMove();
-    if (Stopped()) return eval::kDraw;
+      DoMove(m);
+      const int score = -Quiescence(-beta, -alpha, ply + 1, pos_.InCheck());
+      pos_.UndoMove();
+      if (Stopped()) return eval::kDraw;
 
-    if (score > best) {
-      best = score;
-      best_move = m;
-      if (score > alpha) {
-        alpha = score;
-        if (score >= beta) break;
+      if (score > best) {
+        best = score;
+        best_move = m;
+        if (score > alpha) {
+          alpha = score;
+          if (score >= beta) break;
+        }
       }
     }
   }
@@ -828,16 +854,19 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   // so descendant nodes always have a valid baseline for `improving`.
   // Refine `eval` with TT bounds for pruning decisions while keeping the raw
   // static eval in `stack_[ply].static_eval`.
-  Node& node = stack_[ply];
+  PlyState& node = stack_[ply];
+  MoveBuffer& buf = move_bufs_[ply];
   const bool prune_ok = !pv_node && !in_check && !IsMateScore(beta) && !IsMateScore(alpha);
   int raw_eval = eval::kInfinite;
   int eval = 0;
   bool improving = false;
+  CorrIndices corr_idx{};
   node.static_eval = eval::kInfinite;
 
   if (!in_check) {
+    corr_idx = ComputeCorrIndices();
     raw_eval = std::clamp(Evaluate(eval::dump::Site::kPrune, ply) +
-                              EvalCorrection(pos_.SideToMove(), ply),
+                              EvalCorrection(pos_.SideToMove(), ply, corr_idx),
                           -kMateInMaxPly + 1, kMateInMaxPly - 1);
     node.static_eval = raw_eval;
     eval = raw_eval;
@@ -914,26 +943,38 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
   int tacticals_searched_count = 0;
 
   if (in_check) {
-    node.moves.Clear();
-    movegen::GenerateLegal(pos_, node.moves);
+    buf.moves.Clear();
+    movegen::GenerateLegal(pos_, buf.moves);
     // Shogi has no stalemate: no legal move means mated, whether in check or not.
-    if (node.moves.Empty()) return -eval::kMate + ply;
+    if (buf.moves.Empty()) return -eval::kMate + ply;
 
     ScoreMoves(ply, tt_move);
 
-    for (int i = 0; i < node.moves.Size(); ++i) {
+    for (int i = 0; i < buf.moves.Size(); ++i) {
       const Move m = PickMove(ply, i);
       const bool quiet = IsQuiet(pos_, m);
       if (i == 0 && m == tt_move && !quiet) tt_capture = true;
-      const bool gives_check = pos_.GivesCheck(m);
-      const bool is_killer_or_cm =
-          quiet && (m == node.killers[0] || m == node.killers[1] || m == cm);
-      const int quiet_hist = quiet ? CombinedQuietHistory(us, cont, m) : 0;
       if (quiet) {
         ++quiets_tried;
         if (quiets_searched_count < 64) quiets_searched[quiets_searched_count++] = m;
       } else {
         if (tacticals_searched_count < 32) tacticals_searched[tacticals_searched_count++] = m;
+      }
+
+      int reduction = 0;
+      const int child_depth = depth - 1;
+      if (i > 0 && quiet && depth >= 3 && i >= 2 + (pv_node ? 1 : 0)) {
+        const bool is_killer_or_cm = (m == node.killers[0] || m == node.killers[1] || m == cm);
+        const bool gives_check = pos_.GivesCheck(m);
+        const int quiet_hist = CombinedQuietHistory(us, cont, m);
+        int r = Reduction1024(depth, i);
+        if (pv_node) r -= 1024;
+        if (cut_node) r += 1024;
+        if (tt_capture) r += 1024;
+        if (is_killer_or_cm) r -= 1024;
+        if (gives_check) r -= 1024;
+        r -= std::clamp((quiet_hist * 1024) / kLmrHistoryDivisor, -2048, 2048);
+        reduction = std::clamp(r / 1024, 0, std::max(child_depth - 1, 0));
       }
 
       const PieceType raw_mover = m.IsDrop() ? m.DroppedType() : TypeOf(pos_.PieceOn(m.From()));
@@ -942,22 +983,9 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       DoMove(m);
 
       int score;
-      const int child_depth = depth - 1;
       if (i == 0) {
         score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true, pv_node ? false : !cut_node);
       } else {
-        int reduction = 0;
-        if (quiet && depth >= 3 && i >= 2 + (pv_node ? 1 : 0)) {
-          int r = Reduction1024(depth, i);
-          if (pv_node) r -= 1024;
-          if (cut_node) r += 1024;
-          if (tt_capture) r += 1024;
-          if (is_killer_or_cm) r -= 1024;
-          if (gives_check) r -= 1024;
-          r -= std::clamp((quiet_hist * 1024) / kLmrHistoryDivisor, -2048, 2048);
-          reduction = std::clamp(r / 1024, 0, std::max(child_depth - 1, 0));
-        }
-
         score = -AlphaBeta(child_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
         if (reduction > 0 && score > alpha) {
           score = -AlphaBeta(child_depth, -alpha - 1, -alpha, ply + 1, true, !cut_node);
@@ -1048,15 +1076,15 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
           break;
 
         case kStageGenTacticals:
-          node.moves.Clear();
-          movegen::GeneratePseudoLegalCaptures(pos_, node.moves);
+          buf.moves.Clear();
+          movegen::GeneratePseudoLegalCaptures(pos_, buf.moves);
           ScoreTacticals(ply);
           move_idx = 0;
           stage = kStageGoodTacticals;
           break;
 
         case kStageGoodTacticals:
-          while (move_idx < node.moves.Size()) {
+          while (move_idx < buf.moves.Size()) {
             const Move m = PickMove(ply, move_idx++);
             if (m == tt_move) continue;
             if (!movegen::IsMoveLegalNotInCheck(pos_, m, pins)) continue;
@@ -1064,8 +1092,8 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
               is_good_tactical = true;
               return m;
             }
-            if (bad_tactical_count < Node::kMaxBadTacticals) {
-              node.bad_tacticals[bad_tactical_count++] = m;
+            if (bad_tactical_count < MoveBuffer::kMaxBadTacticals) {
+              buf.bad_tacticals[bad_tactical_count++] = m;
             } else {
               return m;
             }
@@ -1123,8 +1151,8 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
             stage = kStageBadTacticals;
             break;
           }
-          node.moves.Clear();
-          movegen::GeneratePseudoLegalQuiets(pos_, node.moves);
+          buf.moves.Clear();
+          movegen::GeneratePseudoLegalQuiets(pos_, buf.moves);
           ScoreQuiets(ply, us, cont);
           move_idx = 0;
           stage = kStageQuiets;
@@ -1135,7 +1163,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
             stage = kStageBadTacticals;
             break;
           }
-          while (move_idx < node.moves.Size()) {
+          while (move_idx < buf.moves.Size()) {
             const Move m = PickMove(ply, move_idx++);
             if (m == tt_move || m == tried_k0 || m == tried_k1 || m == tried_cm) continue;
             if (movegen::IsMoveLegalNotInCheck(pos_, m, pins)) return m;
@@ -1145,7 +1173,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
 
         case kStageBadTacticals:
           if (bad_idx < bad_tactical_count) {
-            return node.bad_tacticals[bad_idx++];
+            return buf.bad_tacticals[bad_idx++];
           }
           stage = kStageDone;
           break;
@@ -1164,37 +1192,57 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
     const int move_index = legal_moves++;
     const bool quiet = IsQuiet(pos_, m);
     if (move_index == 0 && m == tt_move && !quiet) tt_capture = true;
-    const bool gives_check = pos_.GivesCheck(m);
+
+    int gives_check_cache = -1;
+    const auto gives_check = [&]() -> bool {
+      if (gives_check_cache < 0) gives_check_cache = pos_.GivesCheck(m) ? 1 : 0;
+      return gives_check_cache != 0;
+    };
+
+    bool quiet_hist_ready = false;
+    int quiet_hist_val = 0;
+    const auto quiet_hist = [&]() -> int {
+      if (!quiet_hist_ready) {
+        quiet_hist_val = CombinedQuietHistory(us, cont, m);
+        quiet_hist_ready = true;
+      }
+      return quiet_hist_val;
+    };
+
     const bool is_killer_or_cm =
         quiet && (m == node.killers[0] || m == node.killers[1] || m == cm);
-    const int quiet_hist = quiet ? CombinedQuietHistory(us, cont, m) : 0;
 
-    if (prune_ok && best > -eval::kInfinite && !gives_check) {
+    if (prune_ok && best > -eval::kInfinite) {
       if (quiet) {
-        const int lmp_limit =
-            depth <= kLateMoveMaxDepth
-                ? (improving ? kLateMoveCount[depth] : (kLateMoveCount[depth] + 1) / 2 + 2)
-                : 0;
-        if (depth <= kLateMoveMaxDepth && quiets_tried >= lmp_limit) {
-          skip_quiets = true;
-          continue;
+        constexpr int kMaxQuietPruneDepth =
+            std::max({kLateMoveMaxDepth, kFutilityMaxDepth, kHistoryPruningMaxDepth,
+                      kQuietSeePruningMaxDepth});
+        if (depth <= kMaxQuietPruneDepth && !gives_check()) {
+          const int lmp_limit =
+              depth <= kLateMoveMaxDepth
+                  ? (improving ? kLateMoveCount[depth] : (kLateMoveCount[depth] + 1) / 2 + 2)
+                  : 0;
+          if (depth <= kLateMoveMaxDepth && quiets_tried >= lmp_limit) {
+            skip_quiets = true;
+            continue;
+          }
+          const int fp_margin =
+              improving ? (kFutilityBaseImproving + kFutilitySlopeImproving * depth)
+                        : (kFutilityBaseNotImproving + kFutilitySlopeNotImproving * depth);
+          if (depth <= kFutilityMaxDepth && eval + fp_margin <= alpha) {
+            skip_quiets = true;
+            continue;
+          }
+          if (depth <= kHistoryPruningMaxDepth && !is_killer_or_cm &&
+              quiet_hist() < -kHistoryPruningMargin * depth) {
+            continue;
+          }
+          if (depth <= kQuietSeePruningMaxDepth &&
+              !SeeGe(pos_, m, -kQuietSeePruningMargin * depth * depth)) {
+            continue;
+          }
         }
-        const int fp_margin = improving
-                                  ? (kFutilityBaseImproving + kFutilitySlopeImproving * depth)
-                                  : (kFutilityBaseNotImproving + kFutilitySlopeNotImproving * depth);
-        if (depth <= kFutilityMaxDepth && eval + fp_margin <= alpha) {
-          skip_quiets = true;
-          continue;
-        }
-        if (depth <= kHistoryPruningMaxDepth && !is_killer_or_cm &&
-            quiet_hist < -kHistoryPruningMargin * depth) {
-          continue;
-        }
-        if (depth <= kQuietSeePruningMaxDepth &&
-            !SeeGe(pos_, m, -kQuietSeePruningMargin * depth * depth)) {
-          continue;
-        }
-      } else if (!is_good_tactical && depth <= kSeePruningMaxDepth &&
+      } else if (!is_good_tactical && depth <= kSeePruningMaxDepth && !gives_check() &&
                  !SeeGe(pos_, m, -kSeePruningMargin * depth)) {
         continue;
       }
@@ -1236,30 +1284,31 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
       }
     }
 
+    const int child_depth = depth - 1 + extension;
+    int reduction = 0;
+    if (move_index > 0 && quiet && depth >= kLmrMinDepth &&
+        move_index >= 1 + (pv_node ? 1 : 0)) {
+      int r = Reduction1024(depth, move_index);
+      if (pv_node) r -= 1024;
+      if (cut_node) r += 1024;
+      if (prune_ok && !improving) r += 1024;
+      if (tt_capture) r += 1024;
+      if (is_killer_or_cm) r -= 1024;
+      if (gives_check()) r -= 1024;
+      r -= std::clamp((quiet_hist() * 1024) / kLmrHistoryDivisor, -2048, 2048);
+      const int max_reduction = (depth == 2) ? 1 : std::max(child_depth - 1, 0);
+      reduction = std::clamp(r / 1024, 0, max_reduction);
+    }
+
     const PieceType raw_mover = m.IsDrop() ? m.DroppedType() : TypeOf(pos_.PieceOn(m.From()));
     node.moved_pt = m.IsPromotion() ? PromotedType(raw_mover) : raw_mover;
     node.moved_to = m.To();
     DoMove(m);
 
     int score;
-    const int child_depth = depth - 1 + extension;
     if (move_index == 0) {
       score = -AlphaBeta(child_depth, -beta, -alpha, ply + 1, true, pv_node ? false : !cut_node);
     } else {
-      int reduction = 0;
-      if (quiet && depth >= kLmrMinDepth && move_index >= 1 + (pv_node ? 1 : 0)) {
-        int r = Reduction1024(depth, move_index);
-        if (pv_node) r -= 1024;
-        if (cut_node) r += 1024;
-        if (prune_ok && !improving) r += 1024;
-        if (tt_capture) r += 1024;
-        if (is_killer_or_cm) r -= 1024;
-        if (gives_check) r -= 1024;
-        r -= std::clamp((quiet_hist * 1024) / kLmrHistoryDivisor, -2048, 2048);
-        const int max_reduction = (depth == 2) ? 1 : std::max(child_depth - 1, 0);
-        reduction = std::clamp(r / 1024, 0, max_reduction);
-      }
-
       score = -AlphaBeta(child_depth - reduction, -alpha - 1, -alpha, ply + 1, true, true);
       if (reduction > 0 && score > alpha) {
         score = -AlphaBeta(child_depth, -alpha - 1, -alpha, ply + 1, true, !cut_node);
@@ -1312,7 +1361,7 @@ int Search::Worker::AlphaBeta(int depth, int alpha, int beta, int ply, bool null
                              (bound == Bound::kLower && best > raw_eval) ||
                              (bound == Bound::kUpper && best < raw_eval);
     if (update_corr) {
-      UpdateEvalCorrection(us, ply, depth, best - raw_eval);
+      UpdateEvalCorrection(us, ply, depth, best - raw_eval, corr_idx);
     }
   }
 
